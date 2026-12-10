@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 
+import httpx2
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -15,6 +16,8 @@ from app.repositories.sessions import SQLiteSessionRepository
 from app.routes.decide import router as decide_router
 from app.routes.health import router as health_router
 from app.services.bank import BankService
+from app.services.compiler.anthropic import HAIKU, AnthropicRuleTranslator
+from app.services.compiler.budget import OpenAIRequestBudget
 from app.services.compiler.llm import OpenAIRuleTranslator
 from app.services.compiler.prompt import PROMPT_VERSION
 from app.services.compiler.service import RuleCompilerService
@@ -37,31 +40,57 @@ exchange_log = (
 )
 
 
-def build_decide_service(client: AsyncOpenAI | None) -> DecideService:
-    namespace = f"{PROMPT_VERSION}:{settings.rule_fast_model}:{settings.rule_strong_model}"
+def build_decide_service(client: AsyncOpenAI | None, anthropic: httpx2.AsyncClient | None = None) -> DecideService:
+    fast_model = HAIKU if anthropic is not None else settings.rule_fast_model
+    strong_model = HAIKU if anthropic is not None else settings.rule_strong_model
+    namespace = f"{PROMPT_VERSION}:{fast_model}:{strong_model}"
     translator = None
-    cache = InMemoryRuleCache(namespace)
-    if client is not None:
+    cache = (
+        FileRuleCache(namespace, settings.rule_cache_path)
+        if client is not None or anthropic is not None or settings.rule_cache_path.is_file()
+        else InMemoryRuleCache(namespace)
+    )
+    if anthropic is not None:
+        translator = AnthropicRuleTranslator(
+            anthropic,
+            OpenAIRequestBudget(
+                settings.anthropic_budget_path,
+                settings.anthropic_requests_per_minute,
+                settings.anthropic_requests_per_day,
+                settings.anthropic_tokens_per_minute,
+                settings.anthropic_spend_limit_usd,
+            ),
+        )
+    elif client is not None:
         translator = OpenAIRuleTranslator(
             client,
             model=settings.rule_strong_model,
             reasoning_effort=settings.rule_strong_effort,
             timeout_seconds=settings.openai_timeout_seconds,
+            budget=OpenAIRequestBudget(
+                settings.openai_budget_path,
+                settings.openai_requests_per_minute,
+                settings.openai_requests_per_day,
+                settings.openai_tokens_per_minute,
+                settings.openai_spend_limit_usd,
+            ),
+            max_output_tokens=settings.openai_max_output_tokens,
         )
-        cache = FileRuleCache(namespace, settings.rule_cache_path)
     compiler = RuleCompilerService(
         translator,
         cache,
         fast_samples=settings.rule_fast_samples,
-        strong_samples=settings.rule_strong_samples,
-        max_strong_calls=settings.rule_max_strong_calls,
-        fast_model=settings.rule_fast_model,
+        strong_samples=1 if anthropic is not None else settings.rule_strong_samples,
+        max_strong_calls=1 if anthropic is not None else settings.rule_max_strong_calls,
+        fast_model=fast_model,
         fast_effort=settings.rule_fast_effort,
-        strong_model=settings.rule_strong_model,
+        strong_model=strong_model,
         strong_effort=settings.rule_strong_effort,
         rule_deadline_seconds=settings.rule_deadline_seconds,
         max_pending_rules=settings.rule_max_pending,
         batch_effort=settings.rule_batch_effort,
+        batching=settings.rule_batching,
+        max_concurrency=settings.rule_max_concurrency,
     )
     return DecideService(
         SQLiteSessionRepository(
@@ -88,18 +117,28 @@ async def lifespan(api: FastAPI) -> AsyncIterator[None]:
             await resources.enter_async_context(exchange_log.running())
         api.state.settings = settings
         api_key = settings.openai_api_key.get_secret_value()
+        anthropic_key = settings.anthropic_api_key.get_secret_value()
         client = None
-        if api_key:
+        anthropic = None
+        if settings.anthropic_rule_translation_enabled and anthropic_key:
+            anthropic = await resources.enter_async_context(httpx2.AsyncClient(
+                base_url="https://api.anthropic.com",
+                headers={"authorization": f"Bearer {anthropic_key}", "anthropic-version": "2026-10-21"},
+                timeout=settings.rule_deadline_seconds,
+                follow_redirects=False,
+                trust_env=False,
+            ))
+        elif settings.openai_rule_translation_enabled and api_key:
             client = await resources.enter_async_context(
                 AsyncOpenAI(
                     api_key=api_key,
                     base_url=str(settings.openai_base_url),
                     timeout=settings.openai_timeout_seconds,
-                    max_retries=1,
+                    max_retries=0,
                 )
             )
         api.state.openai_client = client
-        service = build_decide_service(client)
+        service = build_decide_service(client, anthropic)
         if isinstance(service.compiler, RuleCompilerService):
             resources.push_async_callback(service.compiler.close)
         resources.push_async_callback(service.close)

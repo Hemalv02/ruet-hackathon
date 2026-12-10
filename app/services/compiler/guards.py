@@ -11,6 +11,7 @@ from app.schemas.rules import AllOf, AnyOf, CompiledRule, Condition, Leaf, NotOf
 from app.services.compiler.bindings import (
     BOUNDARIES,
     BOUND_RE,
+    QUOTED_TEXT,
     balance_bindings,
     first_paid_bindings,
     history_bindings,
@@ -19,7 +20,7 @@ from app.services.compiler.bindings import (
 
 UNDEFINED_PREFIX: Final = "undefined."
 _UNDEFINED_RE: Final = re.compile(r"undefined\.[a-z0-9_]{1,64}")
-_QUOTED_RE: Final = re.compile(r"\"([^\"]*)\"|“([^”]*)”")
+_QUOTED_RE: Final = re.compile(QUOTED_TEXT)
 _NUMBER_RE: Final = re.compile(r"(?<![\w\-.])-?\d+(?![\w.]\d)")
 _AMOUNT_PREFIX_RE: Final = re.compile(
     r"\b(?:the(?: current| requested| transaction| payment)?|this (?:event|payment|transfer)['’]s|its)"
@@ -48,17 +49,88 @@ _OPERATOR_PHRASES: Final = {
 _NOT_RE: Final = re.compile(r"\bit is not the case that\b", re.I)
 _GROUP_PHRASES: Final = {
     AllOf: re.compile(
-        r"\b(?:all of these(?: conditions)?\s*:|all of an empty list of conditions\b)"
+        r"\b(?:all of these(?: conditions)?(?: hold)?\s*:|all of an empty list of conditions\b"
+        r"|(?:two|three|four|five) things(?: are all true| come together)?\s*:)"
         r"|^\s*if\s+(?:it is not the case that\s+)?both\b(?!\s+(?:of|ends?)\b)",
         re.I,
     ),
     AnyOf: re.compile(
-        r"\b(?:any one of these(?: conditions)?\s*:|any of an empty list of conditions\b)"
-        r"|^\s*if\s+(?:it is not the case that\s+)?either\b",
+        r"\b(?:any one of these(?: conditions)?(?: holds?)?\s*:|any of an empty list of conditions\b)"
+        r"|\beither\b(?!\s+of\b)",
         re.I,
     ),
     NotOf: _NOT_RE,
 }
+_ANY_EVIDENCE: Final = re.compile(
+    r"\beither\b|\bany one of\b|\bat least one of\b|\bone of the following\b|\bany of (?:these|the following)\b"
+    r"|\b(?:any|one) of an empty list of conditions\b|\bor\b",
+    re.I,
+)
+_BOUND_OR_RE: Final = re.compile(r"\bor (?:more|less|older|null|bill payments?)\b", re.I)
+_EMPTY_ALL_RE: Final = re.compile(r"\ball of an empty list of conditions\b", re.I)
+_EMPTY_ANY_RE: Final = re.compile(r"\b(?:any|one) of an empty list of conditions\b", re.I)
+_NOT_SCOPE_RE: Final = re.compile(
+    r"\bit is not the case that\s+(?:(?P<all>both\b(?!\s+of\b)|all of\b|(?:two|three|four|five) things\b)"
+    r"|(?P<any>either\b|any one of\b|at least one of\b|any of an empty list of conditions\b))?",
+    re.I,
+)
+_NESTED_GROUPS: Final = {
+    (AllOf, AnyOf): re.compile(r"\bboth\s+either\b", re.I),
+    (AnyOf, AllOf): re.compile(r"\beither\s+both\b", re.I),
+}
+_FACT_EVIDENCE: Final = {
+    "f.mins_since_sim_swap": re.compile(r"\bSIM\b", re.I),
+    "f.mins_since_reset": re.compile(r"\breset", re.I),
+    "f.last_reset_method": re.compile(r"\breset", re.I),
+    "f.mins_since_device_change": re.compile(r"\bdevice", re.I),
+    "f.new_device": re.compile(r"\bdevice", re.I),
+    "f.mins_since_fail": re.compile(r"\bfail|\bunsuccessful|\bdid not work|\bdidn['’]t work", re.I),
+    "f.mins_since_login": re.compile(r"\blog(?:ged)?[\s-]*in", re.I),
+    "f.mins_since_out": re.compile(r"\boutgoing payment", re.I),
+    "counterparty.mins_since_beneficiary_add": re.compile(r"\bbeneficiar|\bsaved\b|\badded\b", re.I),
+    "counterparty.confirmed_fraud": re.compile(r"\bconfirm|\bfraudster", re.I),
+    "txn.amount_pct_of_monthly_avg": re.compile(r"\bpercent|%|\bper cent|\bmonthly|\baverage", re.I),
+    "event.customer.last_active_days": re.compile(r"\bactive|\bdormant|\bactivity|\bused\b", re.I),
+    "event.customer.account_age_days": re.compile(r"\bopened|\bold\b|\bage of the account|\baccount age|\bexisted", re.I),
+    "event.amount": re.compile(
+        r"\bamount|\btaka\b|\b(?:payment|transfer|cash-out|bill|charge|purchase|transaction)s? of\b|\bsum\b|\bvalue\b",
+        re.I,
+    ),
+    "event.customer.avg_monthly_out": re.compile(r"\bmonthly|\baverage", re.I),
+    "event.customer.age_band": re.compile(r"\bage|\baged\b|\byears old\b|\d\s*[-–]\s*\d|60\s*\+", re.I),
+    "event.customer.segment": re.compile(
+        r"\bsegment|\bstudent|\bsalaried|\bbusiness|\belderly|\bexpat|\bgeneral", re.I
+    ),
+}
+_TEXT_DEMANDS: Final = (
+    (re.compile(r"\b(?:average monthly|monthly average)\b", re.I),
+     frozenset({"txn.amount_pct_of_monthly_avg", "event.customer.avg_monthly_out"})),
+    (re.compile(r"\bconfirmed\b.{0,60}\bfraudster|\bfraudster\b", re.I), frozenset({"counterparty.confirmed_fraud"})),
+    (re.compile(r"\bbeneficiary\b", re.I),
+     frozenset({"counterparty.mins_since_beneficiary_add", "event.beneficiary.account_id",
+                "event.beneficiary.bank", "event.beneficiary.name"})),
+)
+_ENUM_WORDS: Final = (
+    (re.compile(r"\bRTGS\b"), "RTGS"),
+    (re.compile(r"\bNPSB\b"), "NPSB"),
+    (re.compile(r"\bBEFTN\b"), "BEFTN"),
+    (re.compile(r"\belderly\b", re.I), "ELDERLY"),
+    (re.compile(r"\bsalaried\b", re.I), "SALARIED"),
+    (re.compile(r"\bstudents?\b", re.I), "STUDENT"),
+    (re.compile(r"\bexpat", re.I), "EXPAT_FAMILY"),
+    (re.compile(r"\bonline\b", re.I), "ONLINE"),
+    (re.compile(r"\bpoint of sale\b|\bPOS\b"), "POS"),
+)
+_ENUM_DOMAINS: Final = {
+    "event.rail": frozenset(r.value for r in Rail),
+    "event.customer.segment": frozenset(v.value for v in Segment),
+    "event.customer.age_band": frozenset(v.value for v in AgeBand),
+    "event.entry_mode": frozenset(v.value for v in EntryMode),
+    "event.verdict": frozenset(v.value for v in Verdict),
+    "event.type": frozenset(v.value for v in EventType),
+}
+_NEGATED_RE: Final = re.compile(r"\b(?:not|never|no|n['’]t|without|un\w+)\b", re.I)
+
 _ENUM_VALUES: Final = frozenset(
     {v.value for enum in (Rail, Segment, AgeBand, EntryMode, Verdict, EventType) for v in enum}
 )
@@ -92,7 +164,17 @@ def strip_quoted(text: str) -> str:
 
 
 def quoted_strings(text: str) -> list[str]:
-    return [m.group(1) if m.group(1) is not None else m.group(2) for m in _QUOTED_RE.finditer(text)]
+    values = []
+    for match in _QUOTED_RE.finditer(text):
+        literal = match[0]
+        if literal.startswith('"') and "\\" in literal:
+            try:
+                values.append(json.loads(literal))
+                continue
+            except ValueError:
+                pass
+        values.append(literal[1:-1])
+    return values
 
 
 def numbers_in(text: str) -> list[int]:
@@ -235,6 +317,116 @@ def _check_condition_words(
     for group, pattern in _GROUP_PHRASES.items():
         if len(pattern.findall(comparison_text)) > groups[group]:
             problems.append(f"the text names a {group.__name__} group missing from the rule")
+    problems.extend(_group_structure_problems(comparison_text, rule.when, groups))
+    if include_advisory:
+        problems.extend(_structure_advice(plain, rule, leaves))
+    return problems
+
+
+def _children_of(condition: Condition, kind: type) -> list[Condition]:
+    found: list[Condition] = []
+    match condition:
+        case NotOf(child):
+            if kind is NotOf:
+                found.append(child)
+            found.extend(_children_of(child, kind))
+        case AllOf(children) | AnyOf(children):
+            if isinstance(condition, kind):
+                found.append(condition)
+            for child in children:
+                found.extend(_children_of(child, kind))
+    return found
+
+
+def _bool_count(leaves: list[Leaf], value: bool) -> int:
+    count = 0
+    for leaf in leaves:
+        values = _leaf_values(leaf)
+        if leaf.op in (Operator.EQ, Operator.IN) and any(v is value for v in values):
+            count += 1
+        elif leaf.op in (Operator.NEQ, Operator.NOT_IN) and any(v is (not value) for v in values):
+            count += 1
+    return count
+
+
+def _group_structure_problems(text: str, condition: Condition, groups: Counter[type]) -> list[str]:
+    problems: list[str] = []
+    nots = _NOT_RE.findall(text)
+    if groups[NotOf] > len(nots):
+        problems.append("the rule negates something the text never says \"it is not the case that\" about")
+    negated = Counter(type(child) for child in _children_of(condition, NotOf))
+    expected = Counter()
+    for match in _NOT_SCOPE_RE.finditer(text):
+        if match["all"]:
+            expected[AllOf] += 1
+        elif match["any"]:
+            expected[AnyOf] += 1
+    for kind, count in expected.items():
+        if negated[kind] < count:
+            problems.append(f"\"it is not the case that\" must cover the whole {kind.__name__} group the text names")
+    if not _ANY_EVIDENCE.search(_BOUND_OR_RE.sub(" ", text)) and any(
+        len(group.children) > 1 for group in _children_of(condition, AnyOf)
+    ):
+        problems.append("the rule has an any group but the text never says either/or or any one of")
+    for (parent, child), phrase in _NESTED_GROUPS.items():
+        if phrase.search(text) and not any(
+            isinstance(item, child) for group in _children_of(condition, parent) for item in group.children
+        ):
+            problems.append(f"the text names a {child.__name__} inside a {parent.__name__} group")
+    for phrase, kind, name in ((_EMPTY_ALL_RE, AllOf, "all"), (_EMPTY_ANY_RE, AnyOf, "any")):
+        explicit = len(phrase.findall(text))
+        actual = sum(1 for g in _children_of(condition, kind) if not g.children)
+        if explicit != actual:
+            problems.append(f"the rule needs exactly {explicit} empty {name} group(s)")
+    return problems
+
+
+def _structure_advice(text: str, rule: CompiledRule, leaves: list[Leaf]) -> list[str]:
+    problems: list[str] = []
+    any_groups = _children_of(rule.when, AnyOf)
+    all_groups = _children_of(rule.when, AllOf)
+    if any(len(g.children) == 1 for g in (*any_groups, *all_groups)) and not re.search(r"\bof these\b", text, re.I):
+        problems.append("a group holds a single condition; a condition from the text may be missing")
+    literal = re.sub(r"\bwhich is (?:always|never) true\b", " ", text, flags=re.I)
+    literal = re.sub(
+        r"\b(?:things|conditions|these|following|them|those|both|all)\b[^.:;]{0,24}?\btrue\b", " ", literal, flags=re.I
+    )
+    filters = Counter(
+        spec.filter[1] for leaf in leaves
+        if (spec := FEATURES.get(leaf.fact)) is not None and spec.filter is not None
+    )
+    for word, value in (("true", True), ("false", False)):
+        stated = _bool_count(leaves, value) + filters["is_true" if value else "is_false"]
+        if len(re.findall(rf"\b{word}\b", literal, re.I)) > stated:
+            problems.append(f"the text compares with {word}, which the rule does not")
+    facts = {leaf.fact for leaf in leaves}
+    for fact in facts:
+        evidence = _FACT_EVIDENCE.get(fact)
+        if evidence is not None and not evidence.search(text):
+            problems.append(f"{fact} is not described by the text")
+    for pattern, allowed in _TEXT_DEMANDS:
+        if pattern.search(text) and not facts & allowed:
+            problems.append(f"the text describes one of {', '.join(sorted(allowed))}, which the rule does not use")
+    values = {v for leaf in leaves for v in _leaf_values(leaf) if isinstance(v, str)}
+    for pattern, value in _ENUM_WORDS:
+        if pattern.search(text) and value not in values:
+            problems.append(f"the text names {value}, which the rule does not use")
+    for leaf in leaves:
+        domain = _ENUM_DOMAINS.get(leaf.fact)
+        if domain is None:
+            continue
+        for value in _leaf_values(leaf):
+            if isinstance(value, str) and value in _ENUM_VALUES and value not in domain:
+                problems.append(f"{value!r} is not a value of {leaf.fact}")
+    for leaf in leaves:
+        if leaf.fact == "counterparty.confirmed_fraud" and leaf.op is Operator.EQ and leaf.value is False:
+            if re.search(r"\bconfirm", text, re.I) and not _NEGATED_RE.search(text):
+                problems.append("the text says the payee is confirmed, so confirmed_fraud must be true")
+    new_payee_facts = {"counterparty.is_new", "counterparty.first_seen_days", "event.counterparty.first_seen"}
+    if "f.out_sum_90m" in facts and not facts & new_payee_facts and re.search(
+        r"\b(?:never (?:been )?paid|new payees?|first (?:paid|payment))\b", text, re.I
+    ):
+        problems.append("the text limits the sum to new payees, which is f.out_new_sum_90m")
     return problems
 
 

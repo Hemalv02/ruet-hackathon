@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from app.schemas.enums import OUTGOING_PAYMENT_TYPES, EventType, Operator
-from app.schemas.keywords import FEATURES
+from app.schemas.keywords import FEATURES, FeatureSpec
 from app.schemas.rules import Leaf, Scalar
 
 
@@ -85,13 +85,14 @@ _EVENT_NAME = (
     r"(?P<family>card payment|bill payment|mfs cash-out|transfer|outgoing payment)s?"
     r"(?:\s*\((?:a )?transfers?, mfs cash-outs?, card payments? or bill payments?\))?"
 )
-_CURRENT_EVENT = r"(?:this (?:one|event|payment|transaction)|the current (?:event|payment|transaction))\b"
+_CURRENT_EVENT = r"(?:this (?:one|event|payment|transaction|transfer)|the current (?:event|payment|transaction|transfer))\b"
 _WINDOW = rf"\s+in (?:the )?(?P<window>[0-9]+) minutes? before {_CURRENT_EVENT}"
-_INCLUDING_CURRENT = (
-    rf"(?:\s*,?\s*(?:and\s+)?(?P<includes>(?:(?:also\s+)?counting|including|plus|together with|along with) "
-    rf"{_CURRENT_EVENT}(?:\s+(?:too|as well))?|"
-    rf"{_CURRENT_EVENT} (?:also counts|counts too|is (?:also )?(?:included|counted)|included|too|as well)\b))?"
+_CURRENT_INCLUSION = (
+    rf"(?P<includes>(?:(?:also\s+)?counting|including|plus|together with|along with) "
+    rf"{_CURRENT_EVENT}(?:\s+(?:too|as well))?(?:\s+if it qualifies)?|"
+    rf"{_CURRENT_EVENT} (?:also counts|counts too|is (?:also )?(?:included|counted)|included|too|as well)\b)"
 )
+_INCLUDING_CURRENT = rf"(?:\s*,?\s*(?:and\s+)?{_CURRENT_INCLUSION})?"
 _FEATURE_END = (
     rf"(?!\s*,?\s*(?:whose|that|with|where|excluding|except|counting|including|{_CURRENT_EVENT})\b)"
     r"(?=\s*(?:[,.;:)]|$)|\s+(?:is|are|and|or|then)\b)"
@@ -110,16 +111,43 @@ _SPOKEN_COUNT_RE = re.compile(
     + _FEATURE_END,
     re.I,
 )
+_PAYER_COUNT = (
+    r"(?:number|count) of (?:(?:different|distinct) (?:sending |sender )?accounts?\b"
+    r"|(?:different|distinct) (?:values of (?:the )?)?(?:sending |sender )?account (?:ids?|identifiers)\b)"
+)
+_PAYER_HISTORY_RE = re.compile(
+    rf"\b(?:the )?(?:{_PAYER_COUNT} (?:that (?:sent|made) (?:earlier |prior |previous )?transfers? to"
+    rf"|(?:among|of|in) (?:the )?(?:earlier |prior |previous )?transfers? (?:to|of))"
+    rf"|(?:number|count) of (?:different|distinct) (?:payers|senders) (?:that (?:sent|made) )?"
+    rf"(?:earlier |prior |previous )?transfers? to"
+    rf"|how many (?:different|distinct) (?:source|sending|sender) accounts? (?:sent|made) "
+    rf"(?:earlier |prior |previous )?transfers? to) the same (?:payee|recipient) account"
+    rf"{_WINDOW}(?:\s*\(both ends of the window included\))?"
+    rf"(?:\s*,?\s*(?:and\s+)?(?P<parenthesized>\()?(?:{_CURRENT_INCLUSION}"
+    rf"|(?P<excludes>(?:not counting|not including|excluding|without counting)\s+{_CURRENT_EVENT}"
+    rf"|{_CURRENT_EVENT} (?:does not count|is (?:not (?:included|counted)|excluded))\b))"
+    rf"(?(parenthesized)\)))?"
+    rf"(?:\s*,(?=\s+is\b))?{_FEATURE_END}",
+    re.I,
+)
+
+
+def _describable_history_feature(spec: FeatureSpec) -> bool:
+    return spec.filter is None and (
+        spec.kind in _FEATURE_MEASURES.values()
+        or (spec.kind == "distinct" and spec.key == "counterparty.account_id" and spec.value_path == "account_id")
+    )
+
+
 _FEATURE_BY_DESCRIPTION: Final = {
     (spec.kind, spec.types, spec.key, spec.window_min, spec.include_current): spec.name
     for spec in FEATURES.values()
-    if spec.filter is None and spec.kind in _FEATURE_MEASURES.values()
+    if _describable_history_feature(spec)
 }
 _FEATURE_BY_WINDOW: Final[dict[tuple[object, ...], tuple[str, ...]]] = {}
-for _spec in FEATURES.values():
-    if _spec.filter is None and _spec.kind in _FEATURE_MEASURES.values():
-        _window_key = (_spec.kind, _spec.types, _spec.key, _spec.window_min)
-        _FEATURE_BY_WINDOW[_window_key] = (*_FEATURE_BY_WINDOW.get(_window_key, ()), _spec.name)
+for _description, _name in _FEATURE_BY_DESCRIPTION.items():
+    _window_key = _description[:4]
+    _FEATURE_BY_WINDOW[_window_key] = (*_FEATURE_BY_WINDOW.get(_window_key, ()), _name)
 
 
 def _feature_for(key: tuple[object, ...], stated: bool) -> str | None:
@@ -184,6 +212,10 @@ def text_clause(text: str) -> Leaf | None:
 def text_bindings(text: str) -> Iterator[Leaf]:
     for match in _TEXT_OR_QUOTE.finditer(text):
         if match["field"] is not None and (leaf := _text_leaf(match)) is not None:
+            if leaf.fact == "event.customer.home_geo" and re.search(
+                r"\b(?:matches|equals)\s+$", text[max(0, match.start() - 30):match.start()], re.I,
+            ):
+                continue
             yield leaf
 
 
@@ -211,13 +243,17 @@ def balance_bindings(text: str) -> Iterator[Leaf]:
 def _history_binding(text: str, match: re.Match[str]) -> tuple[HistoryBinding, int]:
     groups = match.groupdict()
     minutes = int(groups["window"])
-    key = (
-        _FEATURE_MEASURES[groups["measure"]] if "measure" in groups else "count",
-        _FEATURE_EVENTS[groups["family"]],
-        _FEATURE_KEYS[groups["key"]],
-        minutes,
-        groups["includes"] is not None,
-    )
+    includes = groups["includes"] is not None
+    if match.re is _PAYER_HISTORY_RE:
+        key = ("distinct", _FEATURE_EVENTS["transfer"], "counterparty.account_id", minutes, includes)
+    else:
+        key = (
+            _FEATURE_MEASURES[groups["measure"]] if "measure" in groups else "count",
+            _FEATURE_EVENTS[groups["family"]],
+            _FEATURE_KEYS[groups["key"]],
+            minutes,
+            includes,
+        )
     end = match.end()
     if spoken_bound := groups.get("bound"):
         bound = BOUND_RE.fullmatch(spoken_bound)
@@ -228,12 +264,12 @@ def _history_binding(text: str, match: re.Match[str]) -> tuple[HistoryBinding, i
             end = bound.end()
     operator = BOUNDARIES[bound["prefix"] or bound["suffix"]] if bound else None
     value = int(bound["right"] or bound["left"]) if bound else None
-    return HistoryBinding(_feature_for(key, groups["includes"] is not None), minutes, operator, value), end
+    return HistoryBinding(_feature_for(key, includes or groups.get("excludes") is not None), minutes, operator, value), end
 
 
 def history_bindings(text: str) -> Iterator[HistoryBinding]:
     normalized = " ".join(text.lower().split())
-    for pattern in (_DESCRIBED_FEATURE_RE, _SPOKEN_COUNT_RE):
+    for pattern in (_DESCRIBED_FEATURE_RE, _SPOKEN_COUNT_RE, _PAYER_HISTORY_RE):
         for match in pattern.finditer(normalized):
             binding, _ = _history_binding(normalized, match)
             yield binding
@@ -241,7 +277,7 @@ def history_bindings(text: str) -> Iterator[HistoryBinding]:
 
 def history_clause(text: str) -> Leaf | None:
     normalized = " ".join(text.lower().split())
-    for pattern in (_DESCRIBED_FEATURE_RE, _SPOKEN_COUNT_RE):
+    for pattern in (_DESCRIBED_FEATURE_RE, _SPOKEN_COUNT_RE, _PAYER_HISTORY_RE):
         match = pattern.match(normalized)
         if match is None:
             continue

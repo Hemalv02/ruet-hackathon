@@ -25,7 +25,7 @@ from app.services.compiler.local import compile_local
 logger = logging.getLogger(__name__)
 MAX_RECENT_DRAFTS = 512
 MAX_PENDING_RULES = 256
-MIN_BATCH_SIZE = 3
+MIN_BATCH_SIZE = 2
 MAX_BATCH_SIZE = 5
 
 
@@ -64,6 +64,7 @@ class RuleCompilerService:
         max_concurrency: int = 96,
         max_pending_rules: int = MAX_PENDING_RULES,
         batch_effort: ReasoningEffort = "low",
+        batching: bool = True,
     ) -> None:
         self.translator = translator
         self.cache = cache
@@ -77,6 +78,7 @@ class RuleCompilerService:
         self.rule_deadline_seconds = rule_deadline_seconds
         self.max_pending_rules = max_pending_rules
         self.batch_effort = batch_effort
+        self.batching = batching
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._inflight: dict[str, asyncio.Task[CompiledRule | None]] = {}
         self._batches: set[asyncio.Task[BatchSamples]] = set()
@@ -96,25 +98,22 @@ class RuleCompilerService:
             rules.append(found)
         return CompiledRuleset(ruleset.version, ruleset.default_decision, ruleset.default_reason, tuple(rules))
 
-    def _salvage(self, text: str, candidates: list[Candidate]) -> None:
-        rule = self._best_effort(candidates) or self._last_resort(text, candidates) or self._any_parsed(text, candidates)
-        if rule is None:
-            return
-        self._salvaged[text] = rule
-        self._salvaged.move_to_end(text)
-        if len(self._salvaged) > MAX_RECENT_DRAFTS:
-            self._salvaged.popitem(last=False)
-
-    def _remember(self, text: str, candidates: list[Candidate]) -> None:
-        self._salvage(text, candidates)
+    def _remember(self, text: str, candidates: list[Candidate]) -> CompiledRule | None:
         checked = [candidate.rule for candidate in candidates if candidate.valid and candidate.rule is not None]
+        repaired = None if checked else self._last_resort(text, candidates)
+        self._salvaged.pop(text, None)
+        if repaired is not None:
+            self._salvaged[text] = repaired
+            if len(self._salvaged) > MAX_RECENT_DRAFTS:
+                self._salvaged.popitem(last=False)
         if len({rule_signature(rule) for rule in checked}) != 1:
             self._provisional.pop(text, None)
-            return
+            return repaired
         self._provisional[text] = checked[0]
         self._provisional.move_to_end(text)
         if len(self._provisional) > MAX_RECENT_DRAFTS:
             self._provisional.popitem(last=False)
+        return checked[0]
 
     def prewarm(self, ruleset: Ruleset) -> None:
         try:
@@ -157,6 +156,8 @@ class RuleCompilerService:
             return available
 
     async def _keep(self, text: str, rule: CompiledRule) -> None:
+        if self._provisional.get(text) is not rule:
+            return
         try:
             await self.cache.save(text, {k: v for k, v in compiled_rule_to_json(rule).items() if k != "id"})
         except Exception:
@@ -185,7 +186,7 @@ class RuleCompilerService:
 
     def _start_missing(self, missing: list[str], pending: dict[str, asyncio.Task[CompiledRule | None]]) -> None:
         translator = self.translator
-        if self.fast_samples and isinstance(translator, BatchRuleTranslator):
+        if self.batching and self.fast_samples and isinstance(translator, BatchRuleTranslator):
             while len(missing) >= MIN_BATCH_SIZE:
                 texts = tuple(missing[:MAX_BATCH_SIZE])
                 del missing[:MAX_BATCH_SIZE]
@@ -206,6 +207,7 @@ class RuleCompilerService:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*self._keeping, return_exceptions=True)
 
     @staticmethod
     def _with_id(rule: CompiledRule, rule_id: str) -> CompiledRule:
@@ -298,15 +300,14 @@ class RuleCompilerService:
         valid = [c.rule for c in fast if c.valid and c.rule is not None]
         if not valid or len({rule_signature(rule) for rule in valid}) != 1:
             return None
-        if len(fast) == self.fast_samples and len(valid) == len(fast):
-            return valid[0]
-        if len(valid) >= 2 and len(valid) == len(fast):
+        if len(valid) >= 2 or self.fast_samples == 1:
             return valid[0]
         return None
 
     async def _accept(self, text: str, rule: CompiledRule) -> CompiledRule:
         await self.cache.save(text, {k: v for k, v in compiled_rule_to_json(rule).items() if k != "id"})
         self._provisional.pop(text, None)
+        self._salvaged.pop(text, None)
         return rule
 
     async def _sample_group(
@@ -349,10 +350,11 @@ class RuleCompilerService:
 
         anchor = next((c for c in fast if c.raw is not None and not c.valid), None)
         strong: list[Candidate] = []
+        fallback = None
         async with aclosing(self._sample_group(text, self.strong_samples, True, anchor)) as samples:
             async for candidate in samples:
                 strong.append(candidate)
-                self._remember(text, strong + fast)
+                fallback = self._remember(text, strong + fast)
                 if decided := self._consensus(strong, fast):
                     return await self._accept(text, decided)
         calls = self.strong_samples
@@ -368,20 +370,12 @@ class RuleCompilerService:
                 )
             )
             calls += 1
-            self._remember(text, strong + fast)
+            fallback = self._remember(text, strong + fast)
             if decided := self._consensus(strong, fast):
                 return await self._accept(text, decided)
 
-        fallback = self._best_effort(strong + fast)
-        message = "Rule compiled without full agreement"
-        if fallback is None:
-            fallback = self._last_resort(text, strong + fast)
-            message = "Rule compiled despite advisory checks"
-        if fallback is None:
-            fallback = self._any_parsed(text, strong + fast)
-            message = "Rule compiled despite failed checks" if fallback is not None else "No viable translation"
         logger.warning(
-            message,
+            "Rule compiled without full agreement" if fallback is not None else "No viable translation",
             extra={
                 "fields": {
                     "samples": len(strong) + len(fast),
@@ -397,39 +391,23 @@ class RuleCompilerService:
             return None
         votes = Counter(rule_signature(r) for r in strong_valid)
         signature, count = votes.most_common(1)[0]
-        if count >= 2 or len(strong_valid) == 1 and self.strong_samples == 1:
-            return next(r for r in strong_valid if rule_signature(r) == signature)
         fast_signatures = {rule_signature(c.rule) for c in fast if c.valid and c.rule is not None}
+        if count >= 2 or (self.strong_samples == 1 and fast_signatures <= {signature}):
+            return next(r for r in strong_valid if rule_signature(r) == signature)
         for rule in strong_valid:
             if rule_signature(rule) in fast_signatures:
                 return rule
         return None
 
-    def _best_effort(self, candidates: list[Candidate]) -> CompiledRule | None:
-        valid = [(rule_signature(c.rule), c) for c in candidates if c.valid and c.rule is not None]
-        if not valid:
-            return None
-        votes = Counter(signature for signature, _ in valid)
-        _, best = max(valid, key=lambda item: (votes[item[0]], item[1].strong))
-        return best.rule
-
-    def _any_parsed(self, text: str, candidates: list[Candidate]) -> CompiledRule | None:
-        parsed = [c for c in candidates if c.rule is not None]
-        if not parsed:
-            return None
-        votes = Counter(rule_signature(c.rule) for c in parsed if c.rule is not None)
-        best = min(
-            parsed,
-            key=lambda c: (len(c.problems), -votes[rule_signature(c.rule)] if c.rule else 0, not c.strong),
-        )
-        assert best.rule is not None
-        return enforce_outcome(text, sanitize_facts(best.rule))
-
     def _last_resort(self, text: str, candidates: list[Candidate]) -> CompiledRule | None:
+        fallback = None
         for candidate in sorted(candidates, key=lambda c: (len(c.problems), not c.strong)):
             if candidate.rule is None:
                 continue
             repaired = enforce_outcome(text, sanitize_facts(candidate.rule))
-            if not check_rule(text, repaired, include_advisory=False):
-                return repaired
-        return None
+            if check_rule(text, repaired, include_advisory=False):
+                continue
+            if fallback is not None and rule_signature(fallback) != rule_signature(repaired):
+                return None
+            fallback = fallback or repaired
+        return fallback

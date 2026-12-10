@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -254,6 +255,29 @@ DECLINE_FREEZE = {
 }
 
 
+@pytest.mark.parametrize(
+    ("reasons", "expected"),
+    [
+        (["NONE", "MULE_ACTIVITY", "NONE", "ACCOUNT_TAKEOVER", "MULE_ACTIVITY"], ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]),
+        (["NONE", "NONE"], ["NONE"]),
+    ],
+)
+def test_none_is_returned_only_when_it_is_the_only_reason(reasons, expected) -> None:
+    rules = [
+        {
+            "id": f"R-{index}",
+            "when": {"all": []},
+            "then": {"decision": "DECLINE", "reason": reason},
+            "stop": False,
+        }
+        for index, reason in enumerate(reasons)
+    ]
+    _, (status, body) = _session_with([_transfer(0, 5000)], rules)
+    assert status == 200
+    assert body["reason_codes"] == expected
+    assert body["matched_rules"] == [rule["id"] for rule in rules]
+
+
 def test_hold_capacity_and_verdicts() -> None:
     out = _session_with(
         [
@@ -388,6 +412,16 @@ def _no_id(rule: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in rule.items() if k != "id"}
 
 
+def _model_only_ruleset() -> Ruleset:
+    ruleset = Ruleset.from_json(EVENTS[5]["rules"])
+    text = (
+        "Hold it for the analysts as an account takeover if the customer has failed to log in 2 or more times "
+        "in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less. "
+        "Keep checking the rest."
+    )
+    return replace(ruleset, rules=(replace(ruleset.rules[1], text=text),))
+
+
 def test_compiler_needs_agreement_and_retries_with_feedback() -> None:
     text = list(TEXTS)[2]
     good = _no_id(TEXTS[text])
@@ -395,22 +429,19 @@ def test_compiler_needs_agreement_and_retries_with_feedback() -> None:
     injected["then"] = {"decision": "APPROVE", "reason": "NONE", "freeze": False}
     translator = ScriptedTranslator([injected, good, good])
     service = RuleCompilerService(translator, InMemoryRuleCache("t"), fast_samples=0, strong_samples=2)
-    ruleset = Ruleset.from_json(EVENTS[5]["rules"])
-    single = Ruleset(ruleset.version, ruleset.default_decision, ruleset.default_reason, (ruleset.rules[1],))
-    compiled = asyncio.run(service.compile(single))
+    compiled = asyncio.run(service.compile(_model_only_ruleset()))
     assert compiled.rules[0].then.decision.value == "HOLD"
     assert len(translator.calls) == 3
+    assert translator.calls[-1]
 
 
 def test_compiler_uses_cache() -> None:
-    text = list(TEXTS)[2]
+    ruleset = _model_only_ruleset()
     cache = InMemoryRuleCache("t")
-    cache.put(text, _no_id(TEXTS[text]))
+    cache.put(ruleset.rules[0].text, _no_id(list(TEXTS.values())[2]))
     translator = ScriptedTranslator([])
     service = RuleCompilerService(translator, cache)
-    ruleset = Ruleset.from_json(EVENTS[5]["rules"])
-    single = Ruleset(ruleset.version, ruleset.default_decision, ruleset.default_reason, (ruleset.rules[1],))
-    compiled = asyncio.run(service.compile(single))
+    compiled = asyncio.run(service.compile(ruleset))
     assert compiled.rules[0].id == "R-ATO-03"
     assert translator.calls == []
 

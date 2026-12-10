@@ -94,7 +94,7 @@ SESSION_CONFIG: Final = _obj(
     night_start=TIMESTAMP,
     night_end=TIMESTAMP,
     hold_capacity_per_hour=_int(0),
-    gap_timeout_ms=_int(0, 8000),
+    gap_timeout_ms=_int(1, 8000),
     accounts=_list(ACCOUNT_CONFIG),
     rules=RULESET,
 )

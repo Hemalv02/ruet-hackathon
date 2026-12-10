@@ -1,5 +1,6 @@
 import asyncio
 import json
+from decimal import Decimal
 from threading import get_ident
 from types import SimpleNamespace
 
@@ -9,6 +10,8 @@ from app.repositories.rule_cache import FileRuleCache, InMemoryRuleCache
 from app.repositories.sessions import InMemorySessionRepository
 from app.schemas.rules import Ruleset, parse_compiled_rule
 from app.services.bank import BankService
+from app.services.compiler.anthropic import AnthropicRuleTranslator, unpack_rule
+from app.services.compiler.budget import BudgetLimit, OpenAIRequestBudget
 from app.services.compiler.guards import check_rule
 from app.services.compiler.llm import OpenAIRuleTranslator, TranslationError
 from app.services.compiler.service import CompilationFailed, RuleCompilerService
@@ -213,9 +216,9 @@ def test_unanimous_wrong_history_binding_cannot_become_a_fallback_or_cache_hit()
         compiler = RuleCompilerService(Translator(), cache)
         source = ruleset(text)
         assert compiler.provisional(source) is None
-        compiled = await compiler.compile(source)
-        assert compiled.rules[0] == parse_compiled_rule(wrong, "R1")
-        assert compiler._provisional.get(text) is None
+        with pytest.raises(CompilationFailed):
+            await compiler.compile(source)
+        assert compiler.provisional(source) is None
         assert compiler._available(source.rules[0]) is None
 
     asyncio.run(run())
@@ -315,8 +318,9 @@ def test_known_clauses_compile_locally_and_bad_model_bindings_fail_even_in_fallb
         compiled = await compiler.compile(ruleset(text))
         assert compiled.rules == (parse_compiled_rule(translation(correct), "R1"),)
         assert translator.calls == 0
-        fallback = await compiler.compile(ruleset(model_only))
-        assert fallback.rules[0].when == incorrect.when
+        with pytest.raises(CompilationFailed):
+            await compiler.compile(ruleset(model_only))
+        assert compiler.provisional(ruleset(model_only)) is None
         assert compiler._available(ruleset(model_only).rules[0]) is None
         assert translator.calls > 0
 
@@ -494,9 +498,12 @@ def test_batch_deadline_only_activates_a_complete_set_of_checked_rules(complete)
         payload = event(1, "SESSION_START", config=config)
         try:
             reply = await service.handle(payload)
-            assert reply[0] == 200
+            if complete:
+                assert reply[0] == 200
+            else:
+                assert reply == (422, {"error": "COMPILATION_FAILED"})
             before = await service.handle(event(2, "CARD_TXN"))
-            assert before[1]["decision"] == "HOLD"
+            assert before[1]["decision"] == ("HOLD" if complete else "APPROVE")
             translator.release.set()
             await asyncio.sleep(0.02)
             assert await service.handle(payload) == reply
@@ -518,7 +525,11 @@ def test_openai_batch_uses_input_indexes_and_rejects_ambiguous_mapping(duplicate
     class Responses:
         async def create(self, **kwargs):
             assert kwargs["text"]["format"]["name"] == "compiled_rules"
-            data = json.loads(kwargs["input"].split("\n", 1)[1])
+            instructions, message = kwargs["input"]
+            assert instructions["role"] == "developer"
+            assert message["role"] == "user"
+            assert "instructions" not in kwargs
+            data = json.loads(message["content"].split("\n", 1)[1])
             assert data == [{"index": 0, "text": "first"}, {"index": 1, "text": "second"}]
             rows = [{"index": 1, "rule": second}, {"index": int(duplicate_index), "rule": first}]
             return SimpleNamespace(status="completed", output_text=json.dumps({"rules": rows}))
@@ -569,7 +580,8 @@ def test_clear_boundary_conflicts_never_become_drafts_or_live_rules(condition, l
             assert compiler._provisional.get(source.rules[0].text) is None
         finally:
             translator.release.set()
-            await task
+            with pytest.raises(CompilationFailed):
+                await task
         assert cache.get(source.rules[0].text) is None
 
     asyncio.run(run())
@@ -725,12 +737,98 @@ def test_long_quoted_rule_reaches_the_translator():
 
     class Responses:
         async def create(self, **kwargs):
-            assert literal in kwargs["input"]
+            assert literal in kwargs["input"][1]["content"]
             return SimpleNamespace(status="completed", output_text=json.dumps({"rule": result}))
 
     client = SimpleNamespace(responses=Responses())
     translator = OpenAIRuleTranslator(client, "unused", "medium", 1)
     assert asyncio.run(translator.translate(text)) == result
+
+
+def test_openai_budget_counts_request_windows_across_restarts(tmp_path, monkeypatch):
+    now = 100_000.0
+    monkeypatch.setattr("app.services.compiler.budget.time", lambda: now)
+    path = tmp_path / "budget.sqlite3"
+    budget = OpenAIRequestBudget(path, 1, 2, 10_000, Decimal("10"))
+    budget.reserve("gpt-6.2-sol", 500, 100)
+    restarted = OpenAIRequestBudget(path, 1, 2, 10_000, Decimal("10"))
+    with pytest.raises(BudgetLimit, match="request rate limit"):
+        restarted.reserve("gpt-6.2-astra", 500, 100)
+    now += 61
+    restarted.reserve("gpt-6.2-astra", 500, 100)
+    now += 61
+    with pytest.raises(BudgetLimit, match="request rate limit"):
+        restarted.reserve("gpt-6.2-sol", 500, 100)
+    now += 86400
+    restarted.reserve("gpt-6.2-sol", 500, 100)
+
+
+def test_openai_budget_reconciles_actual_spend_and_honors_provider_backoff(tmp_path, monkeypatch):
+    now = 200_000.0
+    monkeypatch.setattr("app.services.compiler.budget.time", lambda: now)
+    budget = OpenAIRequestBudget(tmp_path / "budget.sqlite3", 3, 50, 10_000, Decimal("0.06"))
+    reserved = budget.reserve("gpt-6.2-sol", 4096, 256)
+    with pytest.raises(BudgetLimit, match="spend limit"):
+        budget.reserve("gpt-6.2-sol", 4096, 256)
+    assert budget.settle(reserved, {
+        "input_tokens": 1000, "output_tokens": 100,
+        "input_tokens_details": {
+            "cached_tokens": 500, "cache_write_tokens": 250, "cache_write_tokens_details": {"ttl_12h_tokens": 100},
+        },
+    }) == pytest.approx(0.002425)
+    rejected = budget.reserve("gpt-6.2-sol", 4096, 256)
+    budget.reject(rejected, 18)
+    with pytest.raises(BudgetLimit, match="asked the client to wait"):
+        budget.reserve("gpt-6.2-sol", 4096, 256)
+    now += 18
+    budget.reserve("gpt-6.2-sol", 4096, 256)
+
+
+def test_openai_translator_blocks_before_sending_another_large_request(tmp_path, monkeypatch):
+    now = 300_000.0
+    monkeypatch.setattr("app.services.compiler.budget.time", lambda: now)
+    budget = OpenAIRequestBudget(tmp_path / "budget.sqlite3", 3, 50, 10_000, Decimal("10"))
+    result = translation({"fact": "txn.hour", "op": "lt", "value": 6})
+
+    class Responses:
+        async def create(self, **kwargs):
+            return SimpleNamespace(status="completed", output_text=json.dumps({"rule": result}))
+
+    client = SimpleNamespace(responses=Responses())
+    translator = OpenAIRuleTranslator(client, "gpt-6.2-sol", "medium", 1, budget)
+    text = "Hold if the hour is less than 6."
+    assert asyncio.run(translator.translate(text)) == result
+    with pytest.raises(TranslationError, match="token rate limit"):
+        asyncio.run(translator.translate(text))
+    now += 60
+    assert asyncio.run(translator.translate(text)) == result
+
+
+def test_haiku_decodes_validated_postfix_rules_and_records_cost(tmp_path):
+    import httpx2
+
+    amount = {"fact": "event.amount", "op": "gt", "value": 100}
+    postfix = translation([amount, {"all": 0}, {"any": 2}, {"not": True}])
+    expected = translation({"not": {"any": [amount, {"all": []}]}})
+
+    async def respond(request):
+        payload = json.loads(request.content)
+        assert payload["model"] == "claude-haiku-5-5"
+        assert payload["output_config"]["format"]["type"] == "json_schema"
+        return httpx2.Response(200, json={
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": json.dumps({"rule": postfix})}],
+            "usage": {"input_tokens": 100, "cache_read_input_tokens": 900, "output_tokens": 80},
+        })
+
+    async def run():
+        budget = OpenAIRequestBudget(tmp_path / "anthropic.sqlite3", 3, 50, 100_000, Decimal("0.05"))
+        async with httpx2.AsyncClient(base_url="https://api.anthropic.com", transport=httpx2.MockTransport(respond)) as client:
+            assert await AnthropicRuleTranslator(client, budget).translate("test rule") == expected
+
+    asyncio.run(run())
+    with pytest.raises(TranslationError, match="invalid postfix group"):
+        unpack_rule(translation([amount, {"all": 2}]))
 
 
 @pytest.mark.parametrize(
@@ -791,16 +889,19 @@ def test_freeze_wording_variants_keep_the_freeze(freeze_words):
     assert check_rule(text, rule) == []
 
 
-def test_two_agreeing_checked_samples_accept_without_the_third():
+@pytest.mark.parametrize("third", ["pending", "rejected"])
+def test_two_agreeing_checked_samples_accept_without_a_strong_retry(third):
     class Translator:
         def __init__(self):
             self.calls = 0
-            self.release = asyncio.Event()
 
         async def translate(self, *_):
             self.calls += 1
-            if self.calls == 3:
-                await self.release.wait()
+            assert self.calls <= 3
+            if third == "pending" and self.calls == 3:
+                await asyncio.Event().wait()
+            if third == "rejected" and self.calls == 1:
+                return translation({"not": AMOUNT_AND_DAYS})
             return translation(AMOUNT_AND_DAYS)
 
     async def run():
@@ -814,8 +915,8 @@ def test_two_agreeing_checked_samples_accept_without_the_third():
     asyncio.run(run())
 
 
-def test_deadline_uses_the_best_parsed_candidate_when_no_draft_is_checked():
-    text = f"If the hour on the 24-hour Dhaka clock is less than 6, {OUTCOME}"
+def test_deadline_uses_the_checked_candidate_when_other_samples_are_pending():
+    text = "Hold it as mule activity if the hour on the 24-hour Dhaka clock is less than 6. Keep checking the rest."
     good = translation({"fact": "txn.hour", "op": "lt", "value": 6})
 
     class Translator:
@@ -857,5 +958,266 @@ def test_finalized_checked_draft_is_cached_for_later_nights():
         await asyncio.sleep(0.05)
         assert cache.get(AMOUNT_AND_AGE_OF_PAYEE) is not None
         await compiler.close()
+
+    asyncio.run(run())
+
+
+STRUCTURE_OUTCOME = "hold it for the analysts as mule activity, and keep checking the rest."
+
+
+def _leaf(fact, op, value=None):
+    return {"fact": fact, "op": op, "value": value}
+
+
+@pytest.mark.parametrize(
+    ("condition", "correct", "wrong"),
+    [
+        (
+            "the amount is more than 20000 Taka",
+            _leaf("event.amount", "gt", 20000),
+            {"not": _leaf("event.amount", "gt", 20000)},
+        ),
+        (
+            "it is not the case that either the amount is less than 100 or the customer is aged 60 or more",
+            {"not": {"any": [_leaf("event.amount", "lt", 100), _leaf("event.customer.age_band", "eq", "60+")]}},
+            {"any": [{"not": _leaf("event.amount", "lt", 100)}, _leaf("event.customer.age_band", "eq", "60+")]},
+        ),
+        (
+            "the hour on a Dhaka clock is less than 6 and the location is home equals false",
+            {"all": [_leaf("txn.hour", "lt", 6), _leaf("txn.geo_is_home", "eq", False)]},
+            {"any": [_leaf("txn.hour", "lt", 6), _leaf("txn.geo_is_home", "eq", False)]},
+        ),
+        (
+            "the hour on a Dhaka clock is less than 6 and the location is home equals false",
+            {"all": [_leaf("txn.hour", "lt", 6), _leaf("txn.geo_is_home", "eq", False)]},
+            {"all": [_leaf("txn.hour", "lt", 6), _leaf("txn.geo_is_home", "eq", True)]},
+        ),
+        (
+            "the number of different accounts that sent earlier transfers to the same payee account in the 60"
+            " minutes before this one, not counting this transfer, is 3 or more",
+            _leaf("f.payers_60m", "gte", 3),
+            _leaf("f.senders_to_cp_60m", "gte", 3),
+        ),
+        (
+            "the customer added this payee as a beneficiary 30 minutes ago or less",
+            _leaf("counterparty.mins_since_beneficiary_add", "lte", 30),
+            _leaf("f.mins_since_device_change", "lte", 30),
+        ),
+        (
+            "both the transfer is sent by RTGS and the customer is in the elderly segment",
+            {"all": [_leaf("event.rail", "eq", "RTGS"), _leaf("event.customer.segment", "eq", "ELDERLY")]},
+            {"all": [_leaf("event.rail", "eq", "RTGS"), _leaf("event.customer.age_band", "eq", "ELDERLY")]},
+        ),
+        (
+            "both the transfer is sent by RTGS and the customer is in the elderly segment",
+            {"all": [_leaf("event.rail", "eq", "RTGS"), _leaf("event.customer.segment", "eq", "ELDERLY")]},
+            {"all": [_leaf("event.rail", "eq", "RTGS")]},
+        ),
+        (
+            "the bank's analysts have confirmed the payee as a fraudster",
+            _leaf("counterparty.confirmed_fraud", "eq", True),
+            _leaf("counterparty.confirmed_fraud", "eq", False),
+        ),
+        (
+            "all of an empty list of conditions are met, which is always true",
+            {"all": []},
+            {"not": {"all": []}},
+        ),
+    ],
+)
+def test_structure_checks_separate_correct_from_wrong_translations(condition, correct, wrong):
+    text = f"If {condition}, {STRUCTURE_OUTCOME}"
+    assert check_rule(text, parse_compiled_rule(translation(correct), "R1")) == []
+    assert check_rule(text, parse_compiled_rule(translation(wrong), "R1"))
+
+
+@pytest.mark.parametrize(
+    ("condition", "when"),
+    [
+        (
+            "any one of these: the amount is more than 9000 Taka; the customer's account was opened less than 30"
+            " days ago; the customer was last active 200 days or more before tonight",
+            {"any": [
+                _leaf("event.amount", "gt", 9000),
+                _leaf("event.customer.account_age_days", "lt", 30),
+                _leaf("event.customer.last_active_days", "gte", 200),
+            ]},
+        ),
+        (
+            "it is not the case that both the payee was first paid 30 days ago or more and the transfer is sent"
+            " by NPSB",
+            {"not": {"all": [_leaf("counterparty.first_seen_days", "gte", 30), _leaf("event.rail", "eq", "NPSB")]}},
+        ),
+        (
+            "the customer's latest device change was 15 minutes ago or less",
+            _leaf("f.mins_since_device_change", "lte", 15),
+        ),
+        (
+            "the number of different accounts that sent transfers to the same payee account in the 60 minutes"
+            " before this one, counting this one, is 3 or more",
+            _leaf("f.senders_to_cp_60m", "gte", 3),
+        ),
+        (
+            "when three things are all true: the hour on a Dhaka clock is less than 6, the customer was last"
+            " active 100 days or more before tonight, and the amount is more than 5 Taka",
+            {"all": [
+                _leaf("txn.hour", "lt", 6),
+                _leaf("event.customer.last_active_days", "gte", 100),
+                _leaf("event.amount", "gt", 5),
+            ]},
+        ),
+    ],
+)
+def test_structure_checks_accept_correct_desk_phrasings(condition, when):
+    text = f"If {condition}, {STRUCTURE_OUTCOME}"
+    assert check_rule(text, parse_compiled_rule(translation(when), "R1")) == []
+
+
+_PAYER_COUNT = "the number of distinct sending accounts among earlier transfers to the same payee account"
+_PAYER_WINDOW = f"{_PAYER_COUNT} in the 60 minutes before this one"
+_PAYER_BOTH = (
+    f"both {_PAYER_WINDOW}, excluding this transfer, is at least 3 and "
+    f"{_PAYER_WINDOW}, including this transfer, is at least 5"
+)
+_PAYER_BOTH_WHEN = {"all": [_leaf("f.payers_60m", "gte", 3), _leaf("f.senders_to_cp_60m", "gte", 5)]}
+
+
+@pytest.mark.parametrize(
+    ("condition", "correct", "wrong"),
+    [
+        (
+            "the amount is more than 20 Taka",
+            _leaf("event.amount", "gt", 20),
+            {"not": _leaf("event.amount", "gt", 20)},
+        ),
+        (
+            "the amount is more than 20 Taka and the Dhaka clock's hour is less than 6",
+            {"all": [_leaf("event.amount", "gt", 20), _leaf("txn.hour", "lt", 6)]},
+            {"any": [_leaf("event.amount", "gt", 20), _leaf("txn.hour", "lt", 6)]},
+        ),
+        (
+            "it is not the case that either the amount is at least 20 or the amount is less than 10",
+            {"not": {"any": [_leaf("event.amount", "gte", 20), _leaf("event.amount", "lt", 10)]}},
+            {"any": [{"not": _leaf("event.amount", "gte", 20)}, _leaf("event.amount", "lt", 10)]},
+        ),
+        (
+            "either both the amount is more than 20 and the amount is less than 40 or the amount is at least 60",
+            {"any": [{"all": [_leaf("event.amount", "gt", 20), _leaf("event.amount", "lt", 40)]},
+                     _leaf("event.amount", "gte", 60)]},
+            {"all": [{"any": [_leaf("event.amount", "gt", 20), _leaf("event.amount", "lt", 40)]},
+                     _leaf("event.amount", "gte", 60)]},
+        ),
+        (
+            _PAYER_BOTH,
+            _PAYER_BOTH_WHEN,
+            {"all": [_leaf("f.senders_to_cp_60m", "gte", 3), _leaf("f.payers_60m", "gte", 5)]},
+        ),
+    ],
+)
+def test_required_checks_cannot_be_bypassed_when_the_deadline_settles(condition, correct, wrong):
+    text = f"Hold it as mule activity if {condition}. Keep checking the rest."
+    assert check_rule(text, parse_compiled_rule(translation(correct), "R1")) == []
+    assert check_rule(text, parse_compiled_rule(translation(wrong), "R1"), include_advisory=False)
+
+    class Translator:
+        calls = 0
+
+        async def translate(self, *_):
+            self.calls += 1
+            if self.calls > 1:
+                await asyncio.Event().wait()
+            return translation(wrong)
+
+    async def run():
+        translator = Translator()
+        cache = InMemoryRuleCache("test")
+        cache.put(text, translation(wrong))
+        compiler = RuleCompilerService(translator, cache)
+        try:
+            with pytest.raises(TimeoutError):
+                await compiler.compile_until(ruleset(text), asyncio.get_running_loop().time() + 0.08)
+            assert translator.calls > 1
+            assert compiler.provisional(ruleset(text)) is None
+        finally:
+            await compiler.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("finish", [True, False])
+def test_conflicting_checked_rules_do_not_settle_by_vote_without_agreement(finish):
+    text = "Hold it as mule activity if the payee is on the desk's unnamed list. Keep checking the rest."
+
+    class Translator:
+        calls = 0
+
+        async def translate(self, *_):
+            self.calls += 1
+            if self.calls > 2 and not finish:
+                await asyncio.Event().wait()
+            return translation(_leaf(f"undefined.desk_list_{self.calls}", "eq", True))
+
+    async def run():
+        compiler = RuleCompilerService(Translator(), InMemoryRuleCache("test"), fast_samples=2)
+        try:
+            if finish:
+                with pytest.raises(CompilationFailed):
+                    await compiler.compile(ruleset(text))
+            else:
+                with pytest.raises(TimeoutError):
+                    await compiler.compile_until(ruleset(text), asyncio.get_running_loop().time() + 0.08)
+            assert compiler.provisional(ruleset(text)) is None
+        finally:
+            await compiler.close()
+
+    asyncio.run(run())
+
+
+def test_known_grouping_and_distinct_counts_compile_with_no_provider():
+    condition = (
+        'it is not the case that either the memo is equal to "and; or" or '
+        f"{_PAYER_BOTH}"
+    )
+    when = {"not": {"any": [_leaf("event.memo", "eq", "and; or"), _PAYER_BOTH_WHEN]}}
+
+    async def run():
+        compiler = RuleCompilerService(None, InMemoryRuleCache("test"))
+        result = await compiler.compile(ruleset(f"If {condition}, {OUTCOME}"))
+        assert result.rules == (parse_compiled_rule(translation(when), "R1"),)
+
+    asyncio.run(run())
+
+
+def test_wrong_distinct_count_update_keeps_the_previous_ruleset_active():
+    class Translator:
+        async def translate(self, *_):
+            return translation(_leaf("f.senders_to_cp_60m", "gte", 3))
+
+    async def run():
+        compiler = RuleCompilerService(Translator(), InMemoryRuleCache("test"), fast_samples=2, strong_samples=1,
+                                       max_strong_calls=1)
+        service = DecideService(
+            InMemorySessionRepository(), EventValidator(), BankService(FactService(), RuleEngine()), compiler,
+        )
+        initial = {"version": "initial", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": [
+            {"id": "current", "priority": 1, "enabled": True, "text": f"If the amount is more than 20 Taka, {OUTCOME}"},
+        ]}
+        replacement = {**initial, "version": "replacement", "rules": [
+            {"id": "invalid", "priority": 1, "enabled": True,
+             "text": f"Hold it as mule activity if {_PAYER_WINDOW}, excluding this transfer, is at least 3. "
+                     "Keep checking the rest."},
+        ]}
+        start = event(1, "SESSION_START", config={**EVENTS[1]["config"], "rules": initial})
+        update = event(2, "RULES_UPDATE", rules=replacement)
+        try:
+            assert (await service.handle(start))[0] == 200
+            failed = (422, {"error": "COMPILATION_FAILED"})
+            assert await service.handle(update) == failed
+            assert await service.handle(update) == failed
+            status, body = await service.handle(event(3, "CARD_TXN", amount=100))
+            assert (status, body["decision"], body["matched_rules"]) == (200, "HOLD", ["current"])
+        finally:
+            await service.close()
+            await compiler.close()
 
     asyncio.run(run())

@@ -8,6 +8,8 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 
 **Organizer clarification (10 Dec, 8:31 PM).** The engine chooses the strictest decision, DECLINE > HOLD > APPROVE. `reason_codes` contains reasons only from matched rules whose decision is the winning decision.
 
+**Organizer clarification (10 Dec, 9:06 PM).** Omit `NONE` whenever `reason_codes` contains another reason.
+
 **What we do.**
 - Decision: the most severe decision among the matched rules, DECLINE > HOLD > APPROVE.
 - `reason_codes`: the reasons of the matched rules whose decision equals the winning decision, in evaluation order, without duplicates. `NONE` is dropped when any fraud family is present, and `["NONE"]` is used when nothing else remains.
@@ -63,7 +65,7 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 **What we do.** Each of these returns `400 INVALID_FIELD`:
 - an empty `session_id`;
 - `seq < 1`, or `ref_seq < 1`;
-- a negative `balance`, `hold_capacity_per_hour`, `gap_timeout_ms`, `account_age_days`, `last_active_days` or `avg_monthly_out`;
+- a negative `balance`, `hold_capacity_per_hour`, `account_age_days`, `last_active_days` or `avg_monthly_out`, or a non-positive `gap_timeout_ms`;
 - any enum value outside its published set: `rail`, `segment`, `age_band`, `entry_mode`, `verdict`, or a ruleset `default` decision or reason;
 - a timestamp that is not exactly `YYYY-MM-DDTHH:MM:SS+06:00`, or that names an impossible date;
 - a `first_seen` that is not a real date in `YYYY-MM-DD` form;
@@ -103,9 +105,9 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 **What the PDFs say.** RL 1.8: answer `422 COMPILATION_FAILED` when a ruleset cannot be compiled. Compiling counts towards the 8 s limit of that request.
 
 **What we do.**
-- Admission resolves supported single-condition rules locally and can start shared model translation for other rules ahead of a ruleset's sequence turn.
+- Admission resolves supported conditions and groups locally and can start shared model translation for other rules ahead of a ruleset's sequence turn.
 - When that turn arrives, the worker settles the ruleset before processing any following events. A completed translation gets `ACK`. Failure or expiration of the compilation budget gets a replayable `422 COMPILATION_FAILED`.
-- Near the deadline, the compiler can finalize a complete set of checked translations if extra samples are still pending. Each enabled rule needs a checked translation. Conflicting checked candidates leave that rule unsettled.
+- Near the deadline, the compiler can finalize a complete set of translations that pass required checks. Conflicting checked candidates leave a rule unsettled until a consensus resolves the difference.
 - `COMPILE_WAIT_SECONDS` starts with the HTTP request and leaves time inside the response deadline to commit the result. After a failed start, the starting default applies. After a failed update, the last successful ruleset still applies. A late translation can help compile a future ruleset that uses the same text.
 
 **Risk.** Slow or saturated providers can cause compilation failures, which the grader scores as failures.
@@ -116,9 +118,9 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 
 **What the PDFs say.** RL 1.8 treats compilation per ruleset.
 
-**What we do.** The compiler prefers agreement between checked translations. When agreement is unavailable, it can use the most-voted checked candidate. When no translation passes every check, the compiler tries parsed candidates in order of fewest findings, preferring the strong model on ties. It can correct outcome wording and map unsupported model keywords to `undefined.*`. Repaired candidates must pass required checks, including recognized feature descriptions, explicit numeric boundaries, and exact quoted values. Repaired candidates stay out of the cache. The ruleset fails if any enabled rule has no usable translation.
+**What we do.** The compiler prefers agreement between checked translations. A single checked translation can settle a rule when no other checked translation disagrees. When no translation passes every check, the compiler can correct outcome wording and map unsupported model keywords to `undefined.*`. Repaired candidates must pass required checks for recognized feature descriptions, explicit numeric boundaries, exact quoted values, and recognized group structure. Repaired candidates must agree and stay out of the cache. The ruleset fails if any enabled rule has no usable translation.
 
-**Risk.** A fallback rule failed at least one check, so it may be wrong. The checks are text heuristics, and failing a whole ruleset over one false positive would cost more.
+**Risk.** A translation that passes the checks can still misread wording the compiler cannot verify directly.
 
 **Code.** `app/services/compiler/service.py`.
 
@@ -175,8 +177,9 @@ The grader counts these responses as failures.
 **What the PDFs say.** Any way of reading the rules is allowed (PS 2).
 
 **What we do.**
-- The fast stage asks for three `gpt-6.2-sol` samples. The default reasoning effort is medium for one rule and low for a batch of three to five. Batch results are matched by index and validated against their own text. The usual fast-path acceptance checks that all three samples for the rule agree.
+- The fast stage asks for one `gpt-6.2-sol` sample by default. The default reasoning effort is medium for one rule and low for a batch of two to five. Batch results are matched by index and validated against their own text.
 - The escalation stage uses `gpt-6.2-astra` at medium effort. A strong candidate can agree with another strong candidate or a checked fast candidate. Section 9 describes what happens when agreement is unavailable.
+- The local ledger enforces three requests per rolling minute, 50 per rolling day, a 10,000-token-per-minute estimate, and a cumulative $10 spending cap for the service by default. Both models share that allowance. Local compilation and checked cache hits work independently of the provider limits.
 - The repository verifies translations against deterministic samples and the published Night 0 rules. Live performance depends on the provider and its model configuration.
 
 These are configurable through `RULE_FAST_MODEL`, `RULE_FAST_EFFORT`, `RULE_STRONG_MODEL` and `RULE_STRONG_EFFORT`.

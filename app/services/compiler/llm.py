@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
+from math import isfinite
+from time import perf_counter
 from typing import Any, Final, Literal, Protocol, runtime_checkable
 
-from openai import AsyncOpenAI
+from openai import APIStatusError, AsyncOpenAI, RateLimitError
 
+from app.services.compiler.budget import BudgetLimit, OpenAIRequestBudget
 from app.services.compiler.prompt import OUTPUT_SCHEMA, PROMPT_VERSION, system_prompt, user_message
 
+logger = logging.getLogger(__name__)
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high"]
 _BATCH_SCHEMA: Final = {
     "type": "object",
@@ -61,11 +67,15 @@ class OpenAIRuleTranslator:
         model: str,
         reasoning_effort: ReasoningEffort,
         timeout_seconds: float,
+        budget: OpenAIRequestBudget | None = None,
+        max_output_tokens: int = 4096,
     ) -> None:
         self.client = client
         self.model = model
         self.reasoning_effort = reasoning_effort
         self.timeout_seconds = timeout_seconds
+        self.budget = budget
+        self.max_output_tokens = max_output_tokens
 
     async def translate(
         self,
@@ -105,28 +115,83 @@ class OpenAIRuleTranslator:
     async def _request(
         self, message: str, effort: ReasoningEffort | None, model: str | None, *, batch: bool
     ) -> dict[str, Any]:
+        model = model or self.model
+        effort = effort or self.reasoning_effort
+        messages = [
+            {"role": "developer", "content": system_prompt() + (_BATCH_INSTRUCTIONS if batch else "")},
+            {"role": "user", "content": message},
+        ]
+        response_format = {
+            "format": {
+                "type": "json_schema",
+                "name": "compiled_rules" if batch else "compiled_rule",
+                "schema": _BATCH_SCHEMA if batch else OUTPUT_SCHEMA,
+                "strict": True,
+            }
+        }
+        reservation = None
+        if self.budget is not None:
+            size = len(json.dumps([messages, response_format], ensure_ascii=False, separators=(",", ":")).encode())
+            try:
+                reservation = self.budget.reserve(model, size, self.max_output_tokens)
+            except BudgetLimit as error:
+                raise TranslationError(str(error)) from error
+        started = perf_counter()
+        fields: dict[str, Any] = {"model": model, "effort": effort, "batch": batch, "status": "cancelled"}
         try:
             response = await self.client.responses.create(
-                model=model or self.model,
-                instructions=system_prompt() + (_BATCH_INSTRUCTIONS if batch else ""),
-                input=message,
-                text={
-                    "format": {
-                        "type": "json_schema",
-                        "name": "compiled_rules" if batch else "compiled_rule",
-                        "schema": _BATCH_SCHEMA if batch else OUTPUT_SCHEMA,
-                        "strict": True,
-                    }
-                },
-                reasoning={"effort": effort or self.reasoning_effort},
+                model=model,
+                input=messages,
+                text=response_format,
+                reasoning={"effort": effort},
                 tools=[],
                 store=False,
-                max_output_tokens=16000,
+                max_output_tokens=self.max_output_tokens,
                 prompt_cache_key=PROMPT_VERSION,
+                service_tier="default",
                 timeout=self.timeout_seconds,
             )
         except Exception as error:
+            fields["status"] = type(error).__name__
+            retry_after = 0.0
+            if isinstance(error, RateLimitError):
+                fields["error_code"] = error.code
+                fields["rate_limits"] = {
+                    name: value for name, value in error.response.headers.items()
+                    if name.startswith("x-ratelimit-") or name == "retry-after"
+                }
+                try:
+                    retry_after = float(error.response.headers.get("retry-after", "1"))
+                except ValueError:
+                    retry_after = 1.0
+                if not isfinite(retry_after) or retry_after < 0:
+                    retry_after = 1.0
+            if self.budget is not None and reservation is not None and isinstance(error, APIStatusError):
+                if error.status_code in {400, 401, 403, 404, 422, 429}:
+                    try:
+                        self.budget.reject(reservation, retry_after)
+                    except sqlite3.Error:
+                        logger.exception("Could not record rejected OpenAI request")
             raise TranslationError(f"OpenAI call failed: {type(error).__name__}") from error
+        else:
+            fields["status"] = response.status
+            fields["service_tier"] = getattr(response, "service_tier", None)
+            if usage := getattr(response, "usage", None):
+                fields.update(
+                    input_tokens=usage.input_tokens,
+                    cached_input_tokens=getattr(usage.input_tokens_details, "cached_tokens", None),
+                    cache_write_tokens=getattr(usage.input_tokens_details, "cache_write_tokens", None),
+                    output_tokens=usage.output_tokens,
+                    reasoning_tokens=getattr(usage.output_tokens_details, "reasoning_tokens", None),
+                )
+                if self.budget is not None and reservation is not None and fields["service_tier"] in {None, "default", "standard"}:
+                    try:
+                        fields["estimated_usd"] = self.budget.settle(reservation, usage.model_dump())
+                    except sqlite3.Error:
+                        logger.exception("Could not record OpenAI usage")
+        finally:
+            fields["duration_ms"] = round((perf_counter() - started) * 1000, 2)
+            logger.info("OpenAI rule request", extra={"fields": fields})
         if response.status != "completed":
             raise TranslationError(f"response status {response.status}")
         raw = response.output_text

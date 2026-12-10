@@ -246,6 +246,7 @@ def test_every_event_type_validates(type_: str) -> None:
         ("LOGIN", "success", 0, False, ErrorCode.INVALID_FIELD),
         ("BENEFICIARY_ADD", "beneficiary.account_id", None, False, ErrorCode.MISSING_FIELD),
         ("SESSION_START", "config.gap_timeout_ms", "1500", False, ErrorCode.INVALID_FIELD),
+        ("SESSION_START", "config.gap_timeout_ms", 0, False, ErrorCode.INVALID_FIELD),
         ("SESSION_START", "config.accounts", None, True, ErrorCode.MISSING_FIELD),
         ("SESSION_START", "config.rules", None, True, ErrorCode.MISSING_FIELD),
         ("RULES_UPDATE", "rules", None, False, ErrorCode.MISSING_FIELD),

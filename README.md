@@ -11,7 +11,7 @@ test -e .env || cp .env.example .env
 chmod 600 .env
 ```
 
-Set `OPENAI_API_KEY` in `.env` to replay Night 0 and translate English rules that need a model. Leave `DECIDE_AUTH_TOKEN` empty for the grader. With rootful Docker on Linux, if the container cannot read the bind-mounted `.env`, run `setfacl -m u:10001:r .env` to grant read access to its service UID.
+Night 0 and the supported desk phrasing compile locally without credentials. To opt into the Haiku fallback, set `ANTHROPIC_RULE_TRANSLATION_ENABLED=true` and `ANTHROPIC_API_KEY` in `.env`. Leave `DECIDE_AUTH_TOKEN` empty for the grader. With rootful Docker on Linux, if the container cannot read the bind-mounted `.env`, run `setfacl -m u:10001:r .env` to grant read access to its service UID.
 
 ```sh
 docker compose config -q
@@ -91,8 +91,17 @@ See [Judgement Calls](JUDGEMENT_CALLS.md) for the rationale and the remaining gr
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `OPENAI_API_KEY` | Empty | Enables provider-backed rule translation |
+| `ANTHROPIC_RULE_TRANSLATION_ENABLED` | `false` | Opts into Claude Haiku 5.5 for rules the local compiler and cache cannot resolve |
+| `ANTHROPIC_API_KEY` | Empty | Credential for opted-in Haiku translation |
+| `ANTHROPIC_SPEND_LIMIT_USD` / `ANTHROPIC_BUDGET_PATH` | `20` / `data/anthropic_budget.sqlite3` | Cumulative local Haiku spend guard and persistent ledger |
+| `ANTHROPIC_REQUESTS_PER_MINUTE` / `ANTHROPIC_REQUESTS_PER_DAY` / `ANTHROPIC_TOKENS_PER_MINUTE` | `120` / `1000` / `600000` | Local request and token guards for Haiku |
+| `OPENAI_RULE_TRANSLATION_ENABLED` | `false` | Opts into model translation for rules the local compiler and cache cannot resolve |
+| `OPENAI_API_KEY` | Empty | Credential for opted-in model translation |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API base URL |
+| `OPENAI_REQUESTS_PER_MINUTE` / `OPENAI_REQUESTS_PER_DAY` | `3` / `50` | Shared rolling request limits for model translation |
+| `OPENAI_TOKENS_PER_MINUTE` | `10000` | Estimated token rate for model translation |
+| `OPENAI_SPEND_LIMIT_USD` / `OPENAI_BUDGET_PATH` | `10` / `data/openai_budget.sqlite3` | Cumulative local spend guard and ledger path |
+| `OPENAI_MAX_OUTPUT_TOKENS` | `4096` | Output cap for each model response, including reasoning |
 | `RULE_FAST_MODEL` / `RULE_STRONG_MODEL` | `gpt-6.2-sol` / `gpt-6.2-astra` | First-pass and escalation models |
 | `RULE_BATCH_EFFORT` | `low` | Reasoning effort for grouped first-pass calls |
 | `RULE_CACHE_PATH` | `data/rule_cache.jsonl` | Cache for accepted model translations |
@@ -114,6 +123,8 @@ uv run --locked python -m tests.replay_http http://localhost:8000
 
 The [Night 0 fixture](tests/fixtures/night_0.json) has seven events. The HTTP replay uses a fresh session, sends the out-of-order wave, and checks the transfer's duplicate reply after the session ends. It also checks the health response and malformed JSON rejection. For a cold model-backed replay, set `RULE_CACHE_PATH` to a fresh path before starting the service.
 
+The local spend ledger reserves money before each request at the configured models’ Standard rates and records estimated spend from returned token usage. Interrupted requests with unknown usage keep their reservation. Keep `OPENAI_BUDGET_PATH` on the persistent data volume to carry the limits across container restarts. The local ledger covers requests sent by this service. Use the provider’s hard spend cap to cover other clients on the project.
+
 To run without Docker, use the same `.env` and start Uvicorn after `uv sync --locked`.
 
 ```sh
@@ -132,4 +143,4 @@ The exchange log rotates and retains up to three backups by default. If you enab
 
 ## AI tooling
 
-Codex and Claude Code were used during development. At runtime, Night Watch uses the OpenAI Responses API to translate English rules that need a model. Provider requests contain rule text and translation feedback. The service computes facts, evaluates compiled rules, and updates account state locally.
+Codex and Claude Code were used during development. With model translation enabled, Night Watch uses the selected provider for English rules it cannot compile locally. Haiku takes precedence when both providers are configured. Haiku returns schema-constrained JSON, which the compiler converts to its condition tree and validates before activating the rule. Provider requests contain rule text and translation feedback. The service computes facts, evaluates compiled rules, and updates account state locally.
