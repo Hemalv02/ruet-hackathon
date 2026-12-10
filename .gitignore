@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env*
+!.env.example
+data/
+*.jsonl
+.pytest_cache/
+.ruff_cache/
+dist/
+*.md
+.DS_Store
+*.zip
+problem_set/
+.idea/
+.vscode/

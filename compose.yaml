@@ -1,0 +1,24 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - type: bind
+        source: ./.env
+        target: /srv/.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - exchanges:/srv/data
+    logging:
+      driver: local
+
+volumes:
+  exchanges:
