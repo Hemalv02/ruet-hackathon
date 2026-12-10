@@ -403,7 +403,6 @@ def event_data(obj: Mapping[str, Any], event_type: EventType) -> dict[str, Any]:
     data = _declared_fields(obj, ENVELOPE | EVENT_SPECS[event_type])
     data["type"] = obj["type"]
 
-    # The feature table names these fields even though the request schema does not require them here.
     if event_type is EventType.LOGIN and is_json_int(amount := obj.get("amount")):
         data["amount"] = amount
     if event_type is EventType.MFS_CASHOUT and isinstance(device_id := obj.get("device_id"), str):

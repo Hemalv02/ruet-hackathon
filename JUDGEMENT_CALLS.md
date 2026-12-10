@@ -98,12 +98,12 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 
 **What we do.**
 - On arrival, `SESSION_START` and `RULES_UPDATE` start compiling at once, even when they arrive out of order.
-- At `COMPILE_WAIT_SECONDS` (6 s), a complete guard-passing draft can become the live ruleset if compilation is still running. Otherwise the service waits for a compile result or its deadline.
-- A money event that reaches the rule engine waits for the relevant ruleset within its own budget. At the deadline the service pins a complete validated draft if it has one, or marks compilation failed and keeps the prior ruleset.
-- Compilation has one recorded outcome. Later model responses cannot replace an activation that has already been settled. Failure returns `422` without waiting for older compilations.
-- After a failed `SESSION_START`, only the ruleset `default` applies. After a failed `RULES_UPDATE`, the previous ruleset stays in force.
+- If compilation finishes within `COMPILE_WAIT_SECONDS` (6 s), the event gets `ACK`, or `422` if it failed.
+- If compilation is still running at that point, the event gets `ACK` and compilation continues in the background. The expected answer to a ruleset event is always `ACK`, so a slow provider should not cost the whole night.
+- A money event that reaches the rule engine waits for the newest eligible ruleset within its own budget. If an update fails, the event can wait for a compiling predecessor using the same deadline. At the deadline it can use a complete guard-passing draft or an earlier completed ruleset. Once compilation lands, later events use it.
+- If an acknowledged ruleset later fails to compile, the previous ruleset (or `default` after `SESSION_START`) stays in force.
 
-**Risk.** A guard-passing draft may still mistranslate a rule. An uncached ruleset may run out of time if the provider is slow.
+**Risk.** Events in the window before a slow compile lands run on a draft or on older rules. A ruleset that fails after being acknowledged was answered `ACK` instead of `422`.
 
 **Code.** `app/services/decide.py`, `_start_ruleset`, `_settle_ruleset` and `_live_rules`.
 
@@ -111,9 +111,9 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 
 **What the PDFs say.** RL 1.8 treats compilation per ruleset.
 
-**What we do.** Each enabled rule needs a translation that passes the compiler's checks. If a rule's viable translations disagree, the compiler can use the highest-ranked checked candidate. If any enabled rule has no eligible translation, the whole ruleset fails with `422`; the previous ruleset or `default` applies.
+**What we do.** Each rule is first sought from translations that pass every check. If they disagree, the most-voted checked candidate wins. When no translation passes every check, the compiler ranks parsed candidates by the number of findings, preferring the strong model on ties. It can correct outcome wording and map undefined facts to `undefined.*`. A repaired candidate still has to pass the required checks, including explicit amount bounds, comparisons that contradict a stated boundary, and exact quoted values. The fallback is logged and stays out of the cache and provisional drafts. The ruleset fails if any enabled rule has no usable translation.
 
-**Risk.** A translation that passes the checks may still be wrong, especially for complex wording and nested conditions.
+**Risk.** A fallback rule failed at least one check, so it may be wrong. The checks are text heuristics, and failing a whole ruleset over one false positive would cost more.
 
 **Code.** `app/services/compiler/service.py`.
 

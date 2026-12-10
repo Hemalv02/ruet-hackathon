@@ -84,8 +84,12 @@ def test_guards_preserve_typed_negation_and_literal_lists():
     text = f'If the memo contains any of these, ignoring case: "a b", "a  b", "a b", {OUTCOME}'
     good = {"fact": "event.memo", "op": "contains_any", "value": ["a b", "a  b", "a b"]}
     assert check_rule(text, parse_compiled_rule(translation(good), "R1")) == []
-    for values in [["a b", "a  b"], ["a  b", "a b", "a b"]]:
-        assert check_rule(text, parse_compiled_rule(translation({**good, "value": values}), "R1"))
+    deduplicated = parse_compiled_rule(translation({**good, "value": ["a b", "a  b"]}), "R1")
+    assert check_rule(text, deduplicated)
+    assert check_rule(text, deduplicated, include_advisory=False) == []
+    reordered = parse_compiled_rule(translation({**good, "value": ["a  b", "a b", "a b"]}), "R1")
+    assert check_rule(text, reordered) == []
+    assert evaluate(reordered.when, lambda _: "a  B")
 
 
 def test_guards_keep_missing_facts_distinct_from_inequality():
@@ -157,10 +161,86 @@ def test_guards_reject_swapping_explicit_groups(connector, group, wrong_group):
     assert check_rule(text, parse_compiled_rule(translation({wrong_group: conditions}), "R1"))
 
 
-def test_invalid_translations_are_never_published_or_applied():
+def test_failing_translations_fall_back_per_rule_without_being_cached():
     class Translator:
         async def translate(self, *_):
-            return translation(AMOUNT_AND_DAYS["all"][0])
+            return {
+                "when": {
+                    "all": [
+                        {"fact": "event.amount", "op": "gte", "value": 15000},
+                        {"fact": "payee.age_days", "op": "gte", "value": 15000},
+                    ],
+                },
+                "then": {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": True},
+                "stop": True,
+            }
+
+    async def run():
+        source = ruleset(AMOUNT_AND_AGE_OF_PAYEE)
+        cache = InMemoryRuleCache("test")
+        compiler = RuleCompilerService(Translator(), cache)
+        compiled = await compiler.compile(source)
+        rule = compiled.rules[0]
+        assert rule.id == "R1"
+        assert [leaf.fact for leaf in rule.when.children] == ["event.amount", "undefined.payee_age_days"]
+        assert (rule.then.decision.value, rule.then.reason.value, rule.then.freeze, rule.stop) == (
+            "HOLD",
+            "MULE_ACTIVITY",
+            False,
+            False,
+        )
+        assert cache.get(AMOUNT_AND_AGE_OF_PAYEE) is None
+        assert compiler.provisional(source) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("condition", "leaf"),
+    [
+        ("this payment’s amount is 15000 Taka or more", {"fact": "event.amount", "op": "gt", "value": 15000}),
+        ("this payment’s amount is 15000 Taka or more", {"fact": "event.amount", "op": "gte", "value": 15001}),
+        ("the SIM swap was 60 minutes ago or less", {"fact": "f.mins_since_sim_swap", "op": "lt", "value": 60}),
+    ],
+)
+def test_clear_boundary_conflicts_never_become_drafts_or_live_rules(condition, leaf):
+    class Translator:
+        def __init__(self):
+            self.calls = 0
+            self.other_sample_started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def translate(self, *_):
+            self.calls += 1
+            if self.calls > 1:
+                self.other_sample_started.set()
+                await self.release.wait()
+            return translation(leaf)
+
+    async def run():
+        source = ruleset(f"If {condition}, {OUTCOME}")
+        cache = InMemoryRuleCache("test")
+        translator = Translator()
+        compiler = RuleCompilerService(translator, cache, fast_samples=2, strong_samples=1, max_strong_calls=1)
+        task = asyncio.create_task(compiler.compile(source))
+        try:
+            await asyncio.wait_for(translator.other_sample_started.wait(), 1)
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert compiler.provisional(source) is None
+        finally:
+            translator.release.set()
+            with pytest.raises(CompilationFailed):
+                await task
+        assert cache.get(source.rules[0].text) is None
+
+    asyncio.run(run())
+
+
+def test_compile_fails_when_no_translation_parses():
+    class Translator:
+        async def translate(self, *_):
+            return {"when": {"fact": "event.amount"}, "then": {}, "stop": False}
 
     async def run():
         source = ruleset(AMOUNT_AND_AGE_OF_PAYEE)

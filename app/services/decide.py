@@ -75,8 +75,6 @@ class DecideService:
                 return _error(ErrorCode.UNKNOWN_SESSION)
             session = self.repository.add(self._new_session(event))
 
-        # Admission runs on the event loop without awaiting the ledger worker.
-        # A request arriving after a gap deadline cannot fill it before its timer runs.
         while session.gap_timer is not None and session.gap_timer.when() <= arrived:
             self._skip_gap(session, session.gap_timer.when())
         admitted = self._admit(session, event, arrived)
@@ -135,7 +133,6 @@ class DecideService:
         return Ruleset.from_json(source)
 
     def _advance(self, session: NightSession, now: float) -> None:
-        # Queue every contiguous event even while an earlier event is waiting on rules.
         while session.next_seq in session.pending:
             session.ready.append(session.pending.pop(session.next_seq))
             session.next_seq += 1
@@ -193,7 +190,7 @@ class DecideService:
         if item.future.done():
             return
         if item.activation is not None:
-            self._finish_pending_compile(session, item.activation)
+            self._acknowledge_compiling(session, item.activation)
             return
         logger.warning(
             "Event not answered in time",
@@ -246,16 +243,20 @@ class DecideService:
     async def _live_rules(self, session: NightSession, item: PendingEvent) -> LiveRules:
         activation = session.rules
         assert activation is not None
+        loop = asyncio.get_running_loop()
         commit_margin = min(0.6, self.response_deadline_seconds / 4)
         compile_until = item.deadline - commit_margin
         while True:
-            if not activation.result.done():
+            if not activation.result.done() and loop.time() < compile_until:
                 try:
                     async with asyncio.timeout_at(compile_until):
                         await asyncio.shield(activation.result)
                 except TimeoutError:
-                    self._finish_pending_compile(session, activation)
-            compiled = activation.result.result()
+                    logger.warning(
+                        "Ruleset still compiling at the event deadline",
+                        extra={"fields": {"session_id": session.session_id, "seq": item.event.seq}},
+                    )
+            compiled = activation.result.result() if activation.result.done() else self._provisional(activation)
             if compiled is not None or activation.previous is None:
                 return LiveRules(activation.ruleset, compiled)
             activation = activation.previous
@@ -272,16 +273,14 @@ class DecideService:
             )
             return
         task = self._spawn(self._compile(ruleset))
-        activation.task = task
 
         def complete(done: asyncio.Task[CompiledRuleset | None]) -> None:
-            if not done.cancelled():
-                self._settle_ruleset(session, activation, done.result())
+            self._settle_ruleset(session, activation, None if done.cancelled() else done.result())
 
         task.add_done_callback(complete)
         soft_deadline = item.deadline - self.response_deadline_seconds + self.compile_wait_seconds
         if soft_deadline < item.deadline:
-            activation.soft_timer = loop.call_at(soft_deadline, self._try_provisional, session, activation)
+            activation.soft_timer = loop.call_at(soft_deadline, self._acknowledge_compiling, session, activation)
 
     async def _compile(self, ruleset: Ruleset) -> CompiledRuleset | None:
         try:
@@ -295,31 +294,26 @@ class DecideService:
             )
             return None
 
-    def _try_provisional(self, session: NightSession, activation: RuleActivation) -> None:
-        if activation.result.done() or self.compiler is None:
-            return
+    def _provisional(self, activation: RuleActivation) -> CompiledRuleset | None:
+        if self.compiler is None:
+            return None
         try:
-            draft = self.compiler.provisional(activation.ruleset)
+            return self.compiler.provisional(activation.ruleset)
         except Exception:
             logger.exception("Could not read provisional rules")
-            return
-        if draft is not None:
-            self._settle_ruleset(session, activation, draft)
+            return None
 
-    def _finish_pending_compile(self, session: NightSession, activation: RuleActivation) -> None:
+    def _acknowledge_compiling(self, session: NightSession, activation: RuleActivation) -> None:
         if activation.result.done():
             return
-        task = activation.task
-        if task is not None and task.done() and not task.cancelled():
-            self._settle_ruleset(session, activation, task.result())
-        else:
-            self._try_provisional(session, activation)
-            if not activation.result.done():
-                logger.warning(
-                    "Ruleset unavailable at the deadline",
-                    extra={"fields": {"session_id": session.session_id, "seq": activation.seq}},
-                )
-                self._settle_ruleset(session, activation, None)
+        item = session.outstanding.get(activation.seq)
+        if item is None:
+            return
+        logger.warning(
+            "Ruleset acknowledged while still compiling",
+            extra={"fields": {"session_id": session.session_id, "seq": activation.seq}},
+        )
+        self._resolve(session, item, _ack())
 
     def _settle_ruleset(
         self, session: NightSession, activation: RuleActivation, compiled: CompiledRuleset | None
@@ -330,11 +324,14 @@ class DecideService:
         if activation.soft_timer is not None:
             activation.soft_timer.cancel()
             activation.soft_timer = None
-        if activation.task is not None and not activation.task.done():
-            activation.task.cancel()
-        activation.task = None
-        reply = _ack() if compiled is not None else _error(ErrorCode.COMPILATION_FAILED)
-        self._resolve(session, session.outstanding[activation.seq], reply)
+        item = session.outstanding.get(activation.seq)
+        if item is not None:
+            self._resolve(session, item, _ack() if compiled is not None else _error(ErrorCode.COMPILATION_FAILED))
+        elif compiled is None:
+            logger.warning(
+                "Acknowledged ruleset failed to compile; earlier rules stay live",
+                extra={"fields": {"session_id": session.session_id, "seq": activation.seq}},
+            )
 
     def _spawn(self, coroutine: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coroutine)

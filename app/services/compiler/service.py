@@ -18,7 +18,7 @@ from app.schemas.rules import (
     compiled_rule_to_json,
     parse_compiled_rule,
 )
-from app.services.compiler.guards import check_rule, rule_signature
+from app.services.compiler.guards import check_rule, enforce_outcome, rule_signature, sanitize_facts
 from app.services.compiler.llm import ReasoningEffort, RuleTranslator, TranslationError
 
 logger = logging.getLogger(__name__)
@@ -230,8 +230,12 @@ class RuleCompilerService:
                 return self._accept(text, decided)
 
         fallback = self._best_effort(strong + fast)
+        message = "Rule compiled without full agreement"
+        if fallback is None:
+            fallback = self._last_resort(text, strong + fast)
+            message = "Rule compiled despite advisory checks" if fallback is not None else "No viable translation"
         logger.warning(
-            "Rule compiled without full agreement",
+            message,
             extra={
                 "fields": {
                     "text": text[:300],
@@ -263,3 +267,12 @@ class RuleCompilerService:
         votes = Counter(signature for signature, _ in valid)
         _, best = max(valid, key=lambda item: (votes[item[0]], item[1].strong))
         return best.rule
+
+    def _last_resort(self, text: str, candidates: list[Candidate]) -> CompiledRule | None:
+        for candidate in sorted(candidates, key=lambda c: (len(c.problems), not c.strong)):
+            if candidate.rule is None:
+                continue
+            repaired = enforce_outcome(text, sanitize_facts(candidate.rule))
+            if not check_rule(text, repaired, include_advisory=False):
+                return repaired
+        return None

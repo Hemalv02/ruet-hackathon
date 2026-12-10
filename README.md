@@ -48,7 +48,7 @@ For judging, put the service behind public HTTPS and run one Uvicorn worker and 
 | `RULE_FAST_MODEL` | `gpt-6.2-sol` | First model used for English rules |
 | `RULE_STRONG_MODEL` | `gpt-6.2-astra` | Escalation model |
 | `RULE_CACHE_PATH` | `data/rule_cache.jsonl` | Cache of accepted compiled rules |
-| `COMPILE_WAIT_SECONDS` | `6.0` | Checkpoint for a validated draft while compilation continues |
+| `COMPILE_WAIT_SECONDS` | `6.0` | Time before acknowledging a ruleset that is still compiling |
 | `RESPONSE_DEADLINE_SECONDS` | `7.5` | Internal deadline before the grader's eight-second cutoff |
 
 ## Run the tests

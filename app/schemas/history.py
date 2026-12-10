@@ -13,8 +13,6 @@ _TIMESTAMP: Final = attrgetter("ts_epoch")
 
 
 class EventHistory:
-    """Index earlier events by feature key while preserving sequence order."""
-
     def __init__(self) -> None:
         self._events: dict[tuple[str, str], list[Event]] = {}
         self._last_timestamp: int | None = None

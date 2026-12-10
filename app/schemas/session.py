@@ -72,7 +72,6 @@ class RuleActivation:
     ruleset: Ruleset
     previous: RuleActivation | None
     result: asyncio.Future[CompiledRuleset | None]
-    task: asyncio.Task[CompiledRuleset | None] | None = None
     soft_timer: asyncio.TimerHandle | None = None
 
 
