@@ -7,3 +7,6 @@
 **/*.py[cod]
 **/.env*
 **/*.jsonl
+**/*.jsonl.*
+**/*.sqlite3
+**/*.sqlite3-*

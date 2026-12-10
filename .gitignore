@@ -5,6 +5,9 @@ __pycache__/
 !.env.example
 data/
 *.jsonl
+*.jsonl.*
+*.sqlite3
+*.sqlite3-*
 .pytest_cache/
 .ruff_cache/
 dist/

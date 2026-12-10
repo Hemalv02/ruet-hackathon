@@ -69,26 +69,28 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 
 **Code.** `app/schemas/events.py` `EVENT_SPECS`, and `app/services/validation.py`.
 
-## 6. Account owned by a different customer
+## 6. Session and account invariants
 
-**What the PDFs say.** PS 7.4: `account_id` is "always the account of the event's customer." No error code covers a mismatch.
+**What the PDFs say.** PS 6 puts `SESSION_START` at seq 1 and `SESSION_END` at the final seq. PS 7.4 identifies the source account as the customer's own and an INTERNAL destination as another account in the night.
 
-**What we do.** We don't check it. Only an `account_id` that is not in `config.accounts` is rejected, with `UNKNOWN_ACCOUNT`.
+**What we do.** A start at another seq, duplicate account or customer entries in the opening config, incorrect ownership, and an INTERNAL self-transfer return `400 INVALID_FIELD`. A missing account returns `400 UNKNOWN_ACCOUNT`. After `SESSION_END`, a new higher seq returns `400 INVALID_FIELD`. Previously recorded responses remain replayable, and skipped lower sequences stay stale. None of these 400s consumes a sequence number.
 
 **Risk.** Low.
+
+**Code.** `app/services/validation.py` and `app/services/decide.py`.
 
 ## 7. Gap timeout clock
 
 **What the PDFs say.** PS 6.2 and 7.7: `gap_timeout_ms` is "How long to wait for a missing event."
 
 **What we do.**
-- The clock starts when an event arrives beyond the hole, that is, when the night is first blocked on a missing seq.
+- The clock for a missing seq starts when the first complete, valid event beyond it is admitted.
 - When it expires, every missing seq up to the lowest buffered event is given up at once, and the buffered events are then processed.
-- If the night moves forward but is still blocked on a new hole, the clock restarts from that moment.
+- Each later hole uses the original arrival of the first buffered event that exposed it. Several holes in a single wave can expire together.
 - The gap clock keeps running while the ordered worker waits for compilation.
 - A later copy of a seq that was given up gets `409 STALE_SEQ`.
 
-**Risk.** Medium. The reference may time each hole separately.
+**Risk.** The PDFs give a wait per missing event and leave overlapping gap timers unspecified.
 
 **Code.** `app/services/decide.py`, `_advance` and `_skip_gap`.
 
@@ -97,21 +99,20 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 **What the PDFs say.** RL 1.8: answer `422 COMPILATION_FAILED` when a ruleset cannot be compiled. Compiling counts towards the 8 s limit of that request.
 
 **What we do.**
-- On arrival, `SESSION_START` and `RULES_UPDATE` start compiling at once, even when they arrive out of order.
-- If compilation finishes within `COMPILE_WAIT_SECONDS` (6 s), the event gets `ACK`, or `422` if it failed.
-- If compilation is still running at that point, the event gets `ACK` and compilation continues in the background. The expected answer to a ruleset event is always `ACK`, so a slow provider should not cost the whole night.
-- A money event that reaches the rule engine waits for the newest eligible ruleset within its own budget. If an update fails, the event can wait for a compiling predecessor using the same deadline. At the deadline it can use a complete guard-passing draft or an earlier completed ruleset. Once compilation lands, later events use it.
-- If an acknowledged ruleset later fails to compile, the previous ruleset (or `default` after `SESSION_START`) stays in force.
+- Admission resolves supported single-condition rules locally and can start shared model translation for other rules ahead of a ruleset's sequence turn.
+- When that turn arrives, the worker settles the ruleset before processing any following events. A completed translation gets `ACK`. Failure or expiration of the compilation budget gets a replayable `422 COMPILATION_FAILED`.
+- Near the deadline, the compiler can finalize a complete set of checked translations if extra samples are still pending. Each enabled rule needs a checked translation. Conflicting checked candidates leave that rule unsettled.
+- `COMPILE_WAIT_SECONDS` starts with the HTTP request and leaves time inside the response deadline to commit the result. After a failed start, the starting default applies. After a failed update, the last successful ruleset still applies. A late translation can help compile a future ruleset that uses the same text.
 
-**Risk.** Events in the window before a slow compile lands run on a draft or on older rules. A ruleset that fails after being acknowledged was answered `ACK` instead of `422`.
+**Risk.** Slow or saturated providers can cause compilation failures, which the grader scores as failures.
 
-**Code.** `app/services/decide.py`, `_start_ruleset`, `_settle_ruleset` and `_live_rules`.
+**Code.** `app/services/decide.py`, `_process` and `_compile`.
 
 ## 9. A ruleset where only some rules compile
 
 **What the PDFs say.** RL 1.8 treats compilation per ruleset.
 
-**What we do.** Each rule is first sought from translations that pass every check. If they disagree, the most-voted checked candidate wins. When no translation passes every check, the compiler ranks parsed candidates by the number of findings, preferring the strong model on ties. It can correct outcome wording and map undefined facts to `undefined.*`. A repaired candidate still has to pass the required checks, including explicit amount bounds, comparisons that contradict a stated boundary, and exact quoted values. The fallback is logged and stays out of the cache and provisional drafts. The ruleset fails if any enabled rule has no usable translation.
+**What we do.** The compiler prefers agreement between checked translations. When agreement is unavailable, it can use the most-voted checked candidate. When no translation passes every check, the compiler tries parsed candidates in order of fewest findings, preferring the strong model on ties. It can correct outcome wording and map unsupported model keywords to `undefined.*`. Repaired candidates must pass required checks, including recognized feature descriptions, explicit numeric boundaries, and exact quoted values. Repaired candidates stay out of the cache. The ruleset fails if any enabled rule has no usable translation.
 
 **Risk.** A fallback rule failed at least one check, so it may be wrong. The checks are text heuristics, and failing a whole ruleset over one false positive would cost more.
 
@@ -121,7 +122,7 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 
 **What the PDFs say.** RL 1.6 item 5: a rule that mentions something the table does not define reads a missing fact.
 
-**What we do.** The compiler maps such phrases to `undefined.<name>`. Two common cases are a risk score, and a window the table doesn't list, such as failed logins in 15 minutes. Those facts always read as missing and are never echoed in `facts`.
+**What we do.** The compiler maps such phrases to `undefined.<name>`. Recognized history descriptions with unpublished windows must use a missing fact. A model cannot substitute a published window in a fallback or cache hit. These values always read as missing and are omitted from `facts`.
 
 **Code.** `app/services/compiler/prompt.py` mapping rule 4; `app/schemas/keywords.py` `is_echoed_fact`.
 
@@ -154,13 +155,14 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 
 ## 14. Server-side failures
 
-**What the PDFs say.** Nothing. Any non-PDF status or a timeout fails that event's checks.
+**What the PDFs say.** PS 5.1 counts out-of-contract replies and timeouts as failures.
 
 **What we do.**
 - An ordinary event that reaches `RESPONSE_DEADLINE_SECONDS` (7.5 s) without a result gets `503 {"error":"TIMEOUT"}`. It is skipped for ledger and history updates and a duplicate replays the same response.
-- An unexpected exception while processing gets a replayable `500 {"error":"INTERNAL"}`.
+- A processing or serialization failure can produce a replayable `500 {"error":"INTERNAL"}` in an initialized night. The journal records the reply without ledger or history effects.
+- A journal failure returns `503 {"error":"STORAGE_UNAVAILABLE"}` without applying the event. Controlled admission limits can also return errors before an event consumes its turn.
 
-These are last-resort replies. The grader counts either status as a failure.
+The grader counts these responses as failures.
 
 **Code.** `app/services/decide.py` `handle` and `_drain`.
 
@@ -169,9 +171,9 @@ These are last-resort replies. The grader counts either status as a failure.
 **What the PDFs say.** Any way of reading the rules is allowed (PS 2).
 
 **What we do.**
-- **Fast stage:** three `gpt-6.2-sol` samples at medium reasoning effort. The rule is accepted only when all three pass the guards and agree exactly.
-- **Escalation:** otherwise, `gpt-6.2-astra` at medium effort runs with the guard problems as feedback, and its result needs agreement.
-- **Benchmark:** both models scored 11/11 on a benchmark of hard rules, at 2–5 s per rule. `gpt-5-mini` scored 8/11 on the same benchmark.
+- The fast stage asks for three `gpt-6.2-sol` samples. The default reasoning effort is medium for one rule and low for a batch of three to five. Batch results are matched by index and validated against their own text. The usual fast-path acceptance checks that all three samples for the rule agree.
+- The escalation stage uses `gpt-6.2-astra` at medium effort. A strong candidate can agree with another strong candidate or a checked fast candidate. Section 9 describes what happens when agreement is unavailable.
+- The repository verifies translations against deterministic samples and the published Night 0 rules. Live performance depends on the provider and its model configuration.
 
 These are configurable through `RULE_FAST_MODEL`, `RULE_FAST_EFFORT`, `RULE_STRONG_MODEL` and `RULE_STRONG_EFFORT`.
 

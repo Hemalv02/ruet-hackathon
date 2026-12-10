@@ -220,7 +220,7 @@ VALID_OF_EACH_TYPE = {
     "RULES_UPDATE": _event("RULES_UPDATE", rules=EVENTS[5]["rules"]),
     "SALARY_CREDIT": _event("SALARY_CREDIT", customer=CUSTOMER, account_id="A-113", amount=40000, source="ACME"),
     "SESSION_END": _event("SESSION_END"),
-    "SESSION_START": _event("SESSION_START", config=EVENTS[1]["config"]),
+    "SESSION_START": EVENTS[1],
     "SIM_SWAP": _event("SIM_SWAP", customer=CUSTOMER),
     "TRANSFER": TRANSFER,
 }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
@@ -33,6 +34,7 @@ class FieldSpec:
     fields: Mapping[str, FieldSpec] | None = None
     item: FieldSpec | None = None
     min_value: int | None = None
+    max_value: int | None = None
     min_length: int | None = None
 
 
@@ -40,8 +42,8 @@ def _str(*, min_length: int | None = None) -> FieldSpec:
     return FieldSpec("str", min_length=min_length)
 
 
-def _int(min_value: int | None = None) -> FieldSpec:
-    return FieldSpec("int", min_value=min_value)
+def _int(min_value: int | None = None, max_value: int | None = None) -> FieldSpec:
+    return FieldSpec("int", min_value=min_value, max_value=max_value)
 
 
 def _enum(values: Any) -> FieldSpec:
@@ -92,14 +94,14 @@ SESSION_CONFIG: Final = _obj(
     night_start=TIMESTAMP,
     night_end=TIMESTAMP,
     hold_capacity_per_hour=_int(0),
-    gap_timeout_ms=_int(0),
+    gap_timeout_ms=_int(0, 8000),
     accounts=_list(ACCOUNT_CONFIG),
     rules=RULESET,
 )
 
 ENVELOPE: Final[dict[str, FieldSpec]] = {
     "session_id": _str(min_length=1),
-    "seq": _int(min_value=1),
+    "seq": _int(1, 2**63 - 1),
     "ts": TIMESTAMP,
     "received_at": TIMESTAMP,
 }
@@ -461,4 +463,4 @@ class Event:
         return MISSING
 
     def payload_key(self) -> str:
-        return canonical_payload(self.data)
+        return hashlib.sha256(canonical_payload(self.data).encode("utf-8")).hexdigest()

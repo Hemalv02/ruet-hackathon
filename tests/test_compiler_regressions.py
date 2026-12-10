@@ -1,15 +1,23 @@
 import asyncio
 import json
+from threading import get_ident
 from types import SimpleNamespace
 
 import pytest
 
-from app.repositories.rule_cache import InMemoryRuleCache
+from app.repositories.rule_cache import FileRuleCache, InMemoryRuleCache
+from app.repositories.sessions import InMemorySessionRepository
 from app.schemas.rules import Ruleset, parse_compiled_rule
+from app.services.bank import BankService
 from app.services.compiler.guards import check_rule
-from app.services.compiler.llm import OpenAIRuleTranslator
+from app.services.compiler.llm import OpenAIRuleTranslator, TranslationError
 from app.services.compiler.service import CompilationFailed, RuleCompilerService
-from app.services.rule_engine import evaluate
+from app.services.decide import DecideService
+from app.services.facts import FactService
+from app.services.rule_engine import RuleEngine, evaluate
+from app.services.validation import EventValidator
+from tests.test_contract import EVENTS
+from tests.test_sequencing_regressions import event
 
 
 OUTCOME = "hold it as mule activity and keep checking the rest."
@@ -148,6 +156,71 @@ def test_feature_filters_account_for_condition_words(condition, leaf):
 
 
 @pytest.mark.parametrize(
+    ("condition", "fact", "incorrect_fact", "threshold"),
+    [
+        (
+            "the same card has already made 3 or more card payments in the 30 minutes before this one",
+            "f.card_30m", "f.out_count_30m", 3,
+        ),
+        (
+            "the count of earlier card payments on the same card in the 30 minutes before this event is at least 30",
+            "f.card_30m", "f.card_count_10m", 30,
+        ),
+        (
+            "the largest amount among earlier card payments of the same card in the 30 minutes before this one"
+            " is at least 5000 Taka",
+            "f.card_max_30m", "f.card_30m", 5000,
+        ),
+        (
+            "the sum of amounts over earlier outgoing payments (transfers, MFS cash-outs, card payments or bill payments)"
+            " from the same account in the 30 minutes before this one, including this event is at least 5000 Taka",
+            "f.out_sum_30m_inc", "f.out_sum_30m", 5000,
+        ),
+    ],
+)
+def test_explicit_history_descriptions_bind_to_the_published_feature(condition, fact, incorrect_fact, threshold):
+    text = f"If {condition}, {OUTCOME}"
+    leaf = {"op": "gte", "value": threshold}
+    correct = parse_compiled_rule(translation({**leaf, "fact": fact}), "R1")
+    incorrect = parse_compiled_rule(translation({**leaf, "fact": incorrect_fact}), "R1")
+    assert check_rule(text, correct) == []
+    assert check_rule(text, incorrect, include_advisory=False)
+
+
+def test_filtered_history_description_is_not_treated_as_an_unfiltered_count():
+    text = (
+        "If the number of earlier card payments of the same card in the 10 minutes before this event"
+        f" whose amount is 100 Taka or less is at least 3, {OUTCOME}"
+    )
+    leaf = {"fact": "f.small_card_10m", "op": "gte", "value": 3}
+    assert check_rule(text, parse_compiled_rule(translation(leaf), "R1")) == []
+
+
+def test_unanimous_wrong_history_binding_cannot_become_a_fallback_or_cache_hit():
+    text = (
+        "Hold it as mule activity if the same card has already made 3 or more card payments "
+        "in the 30 minutes before this one. Keep checking the rest."
+    )
+    wrong = translation({"fact": "f.out_count_30m", "op": "gte", "value": 3})
+
+    class Translator:
+        async def translate(self, *_):
+            return wrong
+
+    async def run():
+        cache = InMemoryRuleCache("test")
+        cache.put(text, wrong)
+        compiler = RuleCompilerService(Translator(), cache)
+        source = ruleset(text)
+        assert compiler.provisional(source) is None
+        with pytest.raises(CompilationFailed):
+            await compiler.compile(source)
+        assert compiler.provisional(source) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
     ("connector", "group", "wrong_group"), [("both", "all", "any"), ("either", "any", "all")]
 )
 def test_guards_reject_swapping_explicit_groups(connector, group, wrong_group):
@@ -161,14 +234,16 @@ def test_guards_reject_swapping_explicit_groups(connector, group, wrong_group):
     assert check_rule(text, parse_compiled_rule(translation({wrong_group: conditions}), "R1"))
 
 
-def test_failing_translations_fall_back_per_rule_without_being_cached():
+def test_fallback_preserves_truly_undefined_facts_without_caching_repairs():
+    text = f"If both the amount is 15000 Taka or more and the payee risk score is at least 15000, {OUTCOME}"
+
     class Translator:
         async def translate(self, *_):
             return {
                 "when": {
                     "all": [
                         {"fact": "event.amount", "op": "gte", "value": 15000},
-                        {"fact": "payee.age_days", "op": "gte", "value": 15000},
+                        {"fact": "payee.risk_score", "op": "gte", "value": 15000},
                     ],
                 },
                 "then": {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": True},
@@ -176,21 +251,282 @@ def test_failing_translations_fall_back_per_rule_without_being_cached():
             }
 
     async def run():
-        source = ruleset(AMOUNT_AND_AGE_OF_PAYEE)
+        source = ruleset(text)
         cache = InMemoryRuleCache("test")
         compiler = RuleCompilerService(Translator(), cache)
         compiled = await compiler.compile(source)
         rule = compiled.rules[0]
         assert rule.id == "R1"
-        assert [leaf.fact for leaf in rule.when.children] == ["event.amount", "undefined.payee_age_days"]
+        assert [leaf.fact for leaf in rule.when.children] == ["event.amount", "undefined.payee_risk_score"]
         assert (rule.then.decision.value, rule.then.reason.value, rule.then.freeze, rule.stop) == (
             "HOLD",
             "MULE_ACTIVITY",
             False,
             False,
         )
-        assert cache.get(AMOUNT_AND_AGE_OF_PAYEE) is None
+        assert cache.get(text) is None
         assert compiler.provisional(source) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("condition", "correct", "wrong"),
+    [
+        (
+            'the merchant category is equal to "GROCERY"',
+            {"fact": "event.merchant.category", "op": "eq", "value": "GROCERY"},
+            {"fact": "event.merchant.country", "op": "eq", "value": "GROCERY"},
+        ),
+        (
+            'the merchant’s country is none of these: "BD", "MY"',
+            {"fact": "event.merchant.country", "op": "not_in", "value": ["BD", "MY"]},
+            {"fact": "event.merchant.category", "op": "not_in", "value": ["BD", "MY"]},
+        ),
+        (
+            "the number of earlier card payments on the same card in the 35 minutes before this event is at least 1",
+            {"fact": "undefined.history_35m", "op": "gte", "value": 1},
+            {"fact": "f.card_30m", "op": "gte", "value": 1},
+        ),
+    ],
+)
+def test_known_clauses_compile_locally_and_bad_model_bindings_fail_even_in_fallback(condition, correct, wrong):
+    text = f"If {condition}, {OUTCOME}"
+    model_only = f"Hold it as mule activity if {condition}. Keep checking the rest."
+    incorrect = parse_compiled_rule(translation(wrong), "R1")
+    assert check_rule(text, incorrect, include_advisory=False)
+    assert check_rule(model_only, incorrect, include_advisory=False)
+
+    class Translator:
+        calls = 0
+
+        async def translate(self, *_):
+            self.calls += 1
+            return translation(wrong)
+
+    async def run():
+        translator = Translator()
+        cache = InMemoryRuleCache("test")
+        cache.put(text, translation(wrong))
+        cache.put(model_only, translation(wrong))
+        compiler = RuleCompilerService(translator, cache)
+        compiled = await compiler.compile(ruleset(text))
+        assert compiled.rules == (parse_compiled_rule(translation(correct), "R1"),)
+        assert translator.calls == 0
+        with pytest.raises(CompilationFailed):
+            await compiler.compile(ruleset(model_only))
+        assert translator.calls > 0
+
+    asyncio.run(run())
+
+
+def test_recognized_payee_age_cannot_be_sanitized_into_an_undefined_fact():
+    incorrect_age = {"fact": "undefined.payee_age_days", "op": "gte", "value": 15000}
+    wrong = {"all": [AMOUNT_AND_DAYS["all"][0], incorrect_age]}
+    assert check_rule(AMOUNT_AND_AGE_OF_PAYEE, parse_compiled_rule(translation(wrong), "R1"), include_advisory=False)
+
+
+def test_local_rules_preserve_quoted_punctuation_and_freeze_stop_outcomes():
+    text = 'If the memo contains any of these, ignoring case: "a, then decline it", " বাংলা ", ' \
+        "then decline it as card testing, freeze the account, and don’t check any further rules."
+    expected = {
+        "when": {"fact": "event.memo", "op": "contains_any", "value": ["a, then decline it", " বাংলা "]},
+        "then": {"decision": "DECLINE", "reason": "CARD_TESTING", "freeze": True},
+        "stop": True,
+    }
+
+    async def run():
+        compiler = RuleCompilerService(None, InMemoryRuleCache("test"))
+        compiled = await compiler.compile(ruleset(text))
+        assert compiled.rules == (parse_compiled_rule(expected, "R1"),)
+
+    asyncio.run(run())
+
+
+def test_concurrent_cold_nights_compile_exact_rules_without_provider_slots():
+    class Translator:
+        calls = 0
+
+        async def translate(self, *_):
+            self.calls += 1
+            await asyncio.sleep(4)
+            raise AssertionError("locally recognized rule was sent to the provider")
+
+    async def run():
+        translator = Translator()
+        compiler = RuleCompilerService(translator, InMemoryRuleCache("test"), max_concurrency=1, max_pending_rules=1)
+        service = DecideService(InMemorySessionRepository(), EventValidator(), BankService(FactService(), RuleEngine()), compiler)
+
+        async def night(number):
+            session = f"audit-night-{number}"
+            category = f"CATEGORY-{number}-0"
+            config = {
+                **EVENTS[1]["config"],
+                "rules": {
+                    "version": "fresh",
+                    "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [
+                        {"id": f"R-{row}", "priority": row, "enabled": True,
+                         "text": f'If the merchant category is equal to "CATEGORY-{number}-{row}", {OUTCOME}'}
+                        for row in range(5)
+                    ],
+                },
+            }
+            assert (await service.handle(event(1, "SESSION_START", session_id=session, config=config)))[0] == 200
+            merchant = {"id": "M1", "category": category, "country": "BD"}
+            status, body = await service.handle(event(2, "CARD_TXN", session_id=session, merchant=merchant))
+            assert (status, body["decision"], body["matched_rules"]) == (200, "HOLD", ["R-0"])
+
+        try:
+            await asyncio.wait_for(asyncio.gather(*(night(number) for number in range(6))), 2)
+            assert translator.calls == 0
+        finally:
+            await service.close()
+            await compiler.close()
+
+    asyncio.run(run())
+
+
+def test_batches_model_only_cold_rules_and_retries_a_bad_binding_individually():
+    class Translator:
+        def __init__(self):
+            self.batches = []
+            self.singles = []
+
+        @staticmethod
+        def compile(text):
+            return translation({"fact": "event.merchant.category", "op": "eq", "value": text.split('"')[1]})
+
+        async def translate_batch(self, texts, *_):
+            self.batches.append(texts)
+            await asyncio.sleep(0.03)
+            candidates = [self.compile(text) for text in texts]
+            if '"CATEGORY-0-0"' in texts[0]:
+                candidates[0]["when"]["fact"] = "event.merchant.country"
+            return tuple(candidates)
+
+        async def translate(self, text, *_):
+            self.singles.append(text)
+            await asyncio.sleep(0.03)
+            return self.compile(text)
+
+    async def run():
+        translator = Translator()
+        compiler = RuleCompilerService(translator, InMemoryRuleCache("test"), max_concurrency=6)
+        service = DecideService(
+            InMemorySessionRepository(), EventValidator(), BankService(FactService(), RuleEngine()), compiler,
+            compile_wait_seconds=0.35, response_deadline_seconds=0.8,
+        )
+
+        async def night(number):
+            session = f"batch-night-{number}"
+            category = f"CATEGORY-{number}-0"
+            config = {
+                **EVENTS[1]["config"],
+                "rules": {
+                    "version": "fresh",
+                    "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [
+                        {"id": f"R-{row}", "priority": row, "enabled": True, "text":
+                         f'Hold it as mule activity if the merchant category is equal to "CATEGORY-{number}-{row}".'
+                         " Keep checking the rest."}
+                        for row in range(5)
+                    ],
+                },
+            }
+            assert (await service.handle(event(1, "SESSION_START", session_id=session, config=config)))[0] == 200
+            merchant = {"id": "M1", "category": category, "country": "BD"}
+            status, body = await service.handle(event(2, "CARD_TXN", session_id=session, merchant=merchant))
+            assert (status, body["decision"], body["matched_rules"]) == (200, "HOLD", ["R-0"])
+
+        try:
+            await asyncio.gather(*(night(number) for number in range(6)))
+            assert len(translator.batches) == 18
+            assert all(len(batch) == 5 for batch in translator.batches)
+            assert len(translator.singles) == 2
+            assert all('"CATEGORY-0-0"' in text for text in translator.singles)
+        finally:
+            await service.close()
+            await compiler.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_batch_deadline_only_activates_a_complete_set_of_checked_rules(complete):
+    class Translator:
+        def __init__(self):
+            self.calls = 0
+            self.release = asyncio.Event()
+
+        async def translate_batch(self, texts, *_):
+            self.calls += 1
+            first = self.calls == 1
+            if not first:
+                await self.release.wait()
+            replies = [
+                translation({"fact": "event.merchant.category", "op": "eq", "value": text.split('"')[1]})
+                for text in texts
+            ]
+            if first and not complete:
+                replies[-1]["when"]["fact"] = "event.merchant.country"
+            return tuple(replies)
+
+        async def translate(self, *_):
+            raise AssertionError("the other batch samples are still pending")
+
+    async def run():
+        translator = Translator()
+        compiler = RuleCompilerService(translator, InMemoryRuleCache("test"))
+        service = DecideService(
+            InMemorySessionRepository(), EventValidator(), BankService(FactService(), RuleEngine()), compiler,
+            compile_wait_seconds=0.12, response_deadline_seconds=0.5,
+        )
+        config = {**EVENTS[1]["config"], "rules": dict(EVENTS[1]["config"]["rules"])}
+        config["rules"]["rules"] = [
+            {"id": f"R-{idx}", "priority": idx, "enabled": True,
+             "text": f'Hold it as mule activity if the merchant category is equal to "{category}". Keep checking the rest.'}
+            for idx, category in enumerate(("GROCERY", "BOOKS", "TRAVEL"))
+        ]
+        payload = event(1, "SESSION_START", config=config)
+        try:
+            reply = await service.handle(payload)
+            assert reply[0] == (200 if complete else 422)
+            before = await service.handle(event(2, "CARD_TXN"))
+            assert before[1]["decision"] == ("HOLD" if complete else "APPROVE")
+            translator.release.set()
+            await asyncio.sleep(0.02)
+            assert await service.handle(payload) == reply
+            after = await service.handle(event(3, "CARD_TXN"))
+            assert after[1]["decision"] == before[1]["decision"]
+        finally:
+            translator.release.set()
+            await service.close()
+            await compiler.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("duplicate_index", [False, True])
+def test_openai_batch_uses_input_indexes_and_rejects_ambiguous_mapping(duplicate_index):
+    first = translation({"fact": "event.amount", "op": "gte", "value": 1})
+    second = translation({"fact": "event.amount", "op": "gte", "value": 2})
+
+    class Responses:
+        async def create(self, **kwargs):
+            assert kwargs["text"]["format"]["name"] == "compiled_rules"
+            data = json.loads(kwargs["input"].split("\n", 1)[1])
+            assert data == [{"index": 0, "text": "first"}, {"index": 1, "text": "second"}]
+            rows = [{"index": 1, "rule": second}, {"index": int(duplicate_index), "rule": first}]
+            return SimpleNamespace(status="completed", output_text=json.dumps({"rules": rows}))
+
+    async def run():
+        translator = OpenAIRuleTranslator(SimpleNamespace(responses=Responses()), "unused", "medium", 1)
+        if duplicate_index:
+            with pytest.raises(TranslationError, match="duplicate"):
+                await translator.translate_batch(("first", "second"), "medium", None)
+        else:
+            assert await translator.translate_batch(("first", "second"), "medium", None) == (first, second)
 
     asyncio.run(run())
 
@@ -218,7 +554,7 @@ def test_clear_boundary_conflicts_never_become_drafts_or_live_rules(condition, l
             return translation(leaf)
 
     async def run():
-        source = ruleset(f"If {condition}, {OUTCOME}")
+        source = ruleset(f"Hold it as mule activity if {condition}. Keep checking the rest.")
         cache = InMemoryRuleCache("test")
         translator = Translator()
         compiler = RuleCompilerService(translator, cache, fast_samples=2, strong_samples=1, max_strong_calls=1)
@@ -315,6 +651,69 @@ def test_rule_cache_preserves_whitespace_inside_literals():
     cache.put(spaced, compiled)
     assert cache.get(unspaced) is None
     assert cache.get(spaced) == compiled
+
+
+def test_pending_translation_limit_shares_existing_work_and_recovers():
+    first = "Hold it as mule activity if the amount is at least 1 Taka. Keep checking the rest."
+    second = "Hold it as mule activity if the amount is at least 2 Taka. Keep checking the rest."
+
+    class Translator:
+        def __init__(self):
+            self.calls = []
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def translate(self, text, *_):
+            self.calls.append(text)
+            self.started.set()
+            await self.release.wait()
+            return translation({"fact": "event.amount", "op": "gte", "value": 1 if text == first else 2})
+
+    async def run():
+        translator = Translator()
+        compiler = RuleCompilerService(
+            translator, InMemoryRuleCache("test"), fast_samples=1, max_pending_rules=1,
+        )
+        compiler.prewarm(ruleset(first))
+        await asyncio.wait_for(translator.started.wait(), 1)
+        compiler.prewarm(ruleset(second))
+        with pytest.raises(CompilationFailed, match="queue is full"):
+            await compiler.compile(ruleset(second))
+        duplicate = asyncio.create_task(compiler.compile(ruleset(first)))
+        translator.release.set()
+        assert (await duplicate).rules[0].when.value == 1
+        assert (await compiler.compile(ruleset(second))).rules[0].when.value == 2
+        assert translator.calls == [first, second]
+
+    asyncio.run(run())
+
+
+def test_file_cache_ignores_malformed_records_and_persists_off_the_event_loop(tmp_path):
+    path = tmp_path / "cache.jsonl"
+    good = translation({"fact": "event.amount", "op": "gte", "value": 3})
+    records = InMemoryRuleCache("test")
+    path.write_bytes(
+        b"\xff\n"
+        + json.dumps({"key": records.key("text"), "text": "text", "rule": good}).encode()
+        + b"\n"
+        + json.dumps({"key": records.key("text"), "text": "text", "rule": "broken"}).encode()
+        + b"\n{unfinished"
+    )
+
+    class RecordingFileRuleCache(FileRuleCache):
+        def _append(self, *args):
+            self.writer_thread = get_ident()
+            super()._append(*args)
+
+    async def run():
+        cache = RecordingFileRuleCache("test", path, max_entries=1)
+        assert cache.get("text") == good
+        await cache.save("new", good)
+        assert cache.writer_thread != get_ident()
+        assert cache.get("text") is None
+        assert FileRuleCache("test", path).get("new") == good
+
+    asyncio.run(run())
 
 
 def test_long_quoted_rule_reaches_the_translator():

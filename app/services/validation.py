@@ -16,6 +16,7 @@ from app.schemas.events import (
     parse_date,
     parse_timestamp,
 )
+from app.schemas.session import AccountState
 
 
 def _join(path: str, name: str) -> str:
@@ -55,6 +56,14 @@ class EventValidator:
 
         if problem := self.check_fields(obj, EVENT_SPECS[event_type], ""):
             raise problem
+        if event_type is EventType.SESSION_START:
+            if obj["seq"] != 1:
+                raise ContractError(ErrorCode.INVALID_FIELD, "seq")
+            accounts = obj["config"]["accounts"]
+            account_ids = {account["account_id"] for account in accounts}
+            customer_ids = {account["customer_id"] for account in accounts}
+            if len(account_ids) != len(accounts) or len(customer_ids) != len(accounts):
+                raise ContractError(ErrorCode.INVALID_FIELD, "config.accounts")
 
         ts = parse_timestamp(obj["ts"])
         received_at = parse_timestamp(obj["received_at"])
@@ -100,6 +109,8 @@ class EventValidator:
                     return invalid
                 if spec.min_value is not None and value < spec.min_value:
                     return invalid
+                if spec.max_value is not None and value > spec.max_value:
+                    return invalid
             case "bool":
                 if not isinstance(value, bool):
                     return invalid
@@ -127,13 +138,19 @@ class EventValidator:
                         return problem
         return None
 
-    def account_error(self, event: Event, account_ids: frozenset[str]) -> ContractError | None:
-        if event.type in MONEY_TYPES and event.data["account_id"] not in account_ids:
+    def account_error(self, event: Event, accounts: Mapping[str, AccountState]) -> ContractError | None:
+        if event.type not in MONEY_TYPES:
+            return None
+        account_id = event.data["account_id"]
+        account = accounts.get(account_id)
+        if account is None:
             return ContractError(ErrorCode.UNKNOWN_ACCOUNT, "account_id")
-        if (
-            event.type is EventType.TRANSFER
-            and event.data["rail"] == Rail.INTERNAL
-            and event.data["counterparty"]["account_id"] not in account_ids
-        ):
-            return ContractError(ErrorCode.UNKNOWN_ACCOUNT, "counterparty.account_id")
+        if account.customer_id != event.customer_id:
+            return ContractError(ErrorCode.INVALID_FIELD, "customer.id")
+        if event.type is EventType.TRANSFER and event.data["rail"] == Rail.INTERNAL:
+            destination = event.data["counterparty"]["account_id"]
+            if destination not in accounts:
+                return ContractError(ErrorCode.UNKNOWN_ACCOUNT, "counterparty.account_id")
+            if destination == account_id:
+                return ContractError(ErrorCode.INVALID_FIELD, "counterparty.account_id")
         return None

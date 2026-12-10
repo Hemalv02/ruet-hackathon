@@ -3,11 +3,13 @@ import copy
 import time
 from datetime import datetime, timedelta
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
-from app.repositories.sessions import InMemorySessionRepository
+from app.repositories.sessions import InMemorySessionRepository, SessionPersistenceError
 from app.schemas.events import Event
+from app.schemas.responses import DecideResponse
 from app.schemas.rules import CompiledRuleset, Ruleset, parse_compiled_rule
 from app.schemas.session import NightSession
 from app.services.bank import BankService
@@ -27,9 +29,6 @@ class ControlledCompiler:
     def prewarm(self, ruleset: Ruleset) -> None:
         pass
 
-    def provisional(self, ruleset: Ruleset) -> CompiledRuleset | None:
-        return None
-
     async def compile(self, ruleset: Ruleset) -> CompiledRuleset:
         self.started.put_nowait(ruleset.version)
         if ruleset.version in self.waiting:
@@ -40,14 +39,19 @@ class ControlledCompiler:
 
 
 def service(
-    compiler: ControlledCompiler | None = None, *, deadline: float = 0.9, bank: BankService | None = None
+    compiler: ControlledCompiler | None = None,
+    *,
+    deadline: float = 0.9,
+    compile_wait: float = 0.25,
+    bank: BankService | None = None,
+    repo: InMemorySessionRepository | None = None,
 ) -> DecideService:
     return DecideService(
-        InMemorySessionRepository(),
+        repo if repo is not None else InMemorySessionRepository(),
         EventValidator(),
         bank or BankService(FactService(), RuleEngine()),
         compiler=compiler,
-        compile_wait_seconds=0.04,
+        compile_wait_seconds=compile_wait,
         response_deadline_seconds=deadline,
     )
 
@@ -76,6 +80,7 @@ def update(seq: int, version: str, default: str = "APPROVE") -> bytes:
 
 
 ACK = (200, {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []})
+COMPILATION_FAILED = (422, {"error": "COMPILATION_FAILED"})
 
 
 def session_of(decide: DecideService) -> NightSession:
@@ -122,65 +127,63 @@ def test_timed_out_delivery_has_no_history_or_money_effect_and_replays() -> None
     asyncio.run(run())
 
 
-def test_money_checks_that_bypass_rules_do_not_wait_for_the_compiler() -> None:
+def test_pending_update_blocks_later_money_in_its_night_only() -> None:
     async def run() -> None:
         compiler = ControlledCompiler(waiting=("R2",))
         decide = service(compiler)
-        assert (await decide.handle(start()))[0] == 200
-        replacement = asyncio.create_task(decide.handle(update(2, "R2")))
+        assert await decide.handle(start()) == ACK
+        replacement = asyncio.create_task(decide.handle(update(2, "R2", "DECLINE")))
         assert await compiler.started.get() == "R2"
-        credit = await asyncio.wait_for(decide.handle(event(3, "SALARY_CREDIT", amount=2000)), 0.15)
-        assert credit[1]["balance_after"] == 82000
-        decline = await asyncio.wait_for(decide.handle(event(4, "TRANSFER", amount=83000)), 0.15)
-        assert decline[1]["reason_codes"] == ["INSUFFICIENT_FUNDS"]
+        credit = asyncio.create_task(decide.handle(event(3, "SALARY_CREDIT", amount=2000)))
+        transfer = asyncio.create_task(decide.handle(event(4, "TRANSFER")))
+        assert (
+            await decide.handle(event(1, "SESSION_START", session_id="other", config={
+                **EVENTS[1]["config"], "rules": rules("T1", "APPROVE", None),
+            }))
+        ) == ACK
+        assert (await decide.handle(event(2, "TRANSFER", session_id="other")))[1]["decision"] == "APPROVE"
+        assert not credit.done()
+        assert not transfer.done()
         compiler.waiting["R2"].set()
-        assert (await replacement)[0] == 200
+        assert await replacement == ACK
+        assert (await credit)[1]["balance_after"] == 82000
+        payment = (await transfer)[1]
+        assert (payment["decision"], payment["balance_after"]) == ("DECLINE", 82000)
 
     asyncio.run(run())
 
 
-def test_failed_update_is_answered_while_its_predecessor_compiles() -> None:
+def test_failed_update_keeps_latest_success_in_sequence_order() -> None:
     async def run() -> None:
         compiler = ControlledCompiler(waiting=("R2",), failing=("R3",))
         decide = service(compiler)
-        assert (await decide.handle(start()))[0] == 200
+        assert await decide.handle(start()) == ACK
         prior = asyncio.create_task(decide.handle(update(2, "R2", "HOLD")))
         assert await compiler.started.get() == "R2"
-        bad_update = update(3, "R3", "DECLINE")
-        failure = await asyncio.wait_for(decide.handle(bad_update), 0.15)
-        assert failure == (422, {"error": "COMPILATION_FAILED"})
-        assert await decide.handle(bad_update) == failure
+        payload = update(3, "R3", "DECLINE")
+        failed = asyncio.create_task(decide.handle(payload))
         payment = asyncio.create_task(decide.handle(event(4, "TRANSFER")))
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
+        assert not failed.done()
         assert not payment.done()
         compiler.waiting["R2"].set()
-        assert (await prior)[0] == 200
+        assert await prior == ACK
+        assert await failed == COMPILATION_FAILED
+        assert await decide.handle(payload) == COMPILATION_FAILED
         assert (await payment)[1]["decision"] == "HOLD"
 
     asyncio.run(run())
 
 
-def test_fallback_uses_latest_success_by_sequence_until_a_late_compile_lands() -> None:
+def test_multiple_observed_gaps_share_their_original_wait() -> None:
     async def run() -> None:
-        compiler = ControlledCompiler(waiting=("R2", "R4"))
-        decide = service(compiler, deadline=0.35)
-        assert (await decide.handle(start()))[0] == 200
-        older = asyncio.create_task(decide.handle(update(2, "R2", "HOLD")))
-        assert await compiler.started.get() == "R2"
-        assert (await decide.handle(update(3, "R3", "DECLINE")))[0] == 200
-        assert await compiler.started.get() == "R3"
-        compiler.waiting["R2"].set()
-        assert (await older)[0] == 200
-
-        pending = update(4, "R4")
-        newer = asyncio.create_task(decide.handle(pending))
-        assert await compiler.started.get() == "R4"
-        assert (await decide.handle(event(5, "TRANSFER")))[1]["decision"] == "DECLINE"
-        assert await newer == ACK
-        compiler.waiting["R4"].set()
-        await asyncio.sleep(0.01)
-        assert await decide.handle(pending) == ACK
-        assert (await decide.handle(event(6, "TRANSFER")))[1]["decision"] == "APPROVE"
+        decide = service(deadline=0.35)
+        assert await decide.handle(start(gap_ms=100)) == ACK
+        replies = await asyncio.gather(*(decide.handle(event(seq, "TRANSFER", amount=100)) for seq in (3, 5, 7, 9, 11)))
+        assert [status for status, _ in replies] == [200] * 5
+        assert [body["balance_after"] for _, body in replies] == [79900, 79800, 79700, 79600, 79500]
+        for skipped in (2, 4, 6, 8, 10):
+            assert await decide.handle(event(skipped, "LOGIN")) == (409, {"error": "STALE_SEQ"})
 
     asyncio.run(run())
 
@@ -252,66 +255,110 @@ def test_expired_rule_evaluation_cannot_commit_a_debit() -> None:
     asyncio.run(run())
 
 
-def test_slow_compile_is_acknowledged_and_used_once_ready() -> None:
+def test_start_compile_timeout_is_replayed_and_uses_only_the_starting_default() -> None:
     async def run() -> None:
         compiler = ControlledCompiler(waiting=("R1",))
-        decide = service(compiler, deadline=0.3)
-        first = await asyncio.wait_for(decide.handle(start(enabled=True, default="HOLD")), 0.3)
-        assert first == ACK
-        assert not session_of(decide).rules.result.done()
-        during = await decide.handle(event(2, "TRANSFER"))
-        assert during[1]["decision"] == "HOLD"
-        assert during[1]["facts"] == {}
+        decide = service(compiler, compile_wait=0.03)
+        payload = start(enabled=True, default="HOLD")
+        assert await decide.handle(payload) == COMPILATION_FAILED
         compiler.waiting["R1"].set()
-        await asyncio.sleep(0.01)
-        after = await decide.handle(event(3, "TRANSFER"))
-        assert after[1]["decision"] == "HOLD"
-        assert session_of(decide).rules.result.result() is not None
+        await asyncio.sleep(0)
+        assert await decide.handle(payload) == COMPILATION_FAILED
+        reply = (await decide.handle(event(2, "TRANSFER")))[1]
+        assert reply["decision"] == "HOLD"
+        assert reply["facts"] == {}
+        live = session_of(decide).rules
+        assert live is not None and live.compiled is None
 
     asyncio.run(run())
 
 
-def test_slow_update_uses_previous_rules_until_ready_then_switches() -> None:
-    async def run() -> None:
-        compiler = ControlledCompiler(waiting=("R2",))
-        decide = service(compiler, deadline=0.3)
-        assert await decide.handle(start(enabled=True)) == ACK
-        assert await asyncio.wait_for(decide.handle(update(2, "R2", "DECLINE")), 0.3) == ACK
-        assert (await decide.handle(event(3, "TRANSFER")))[1]["decision"] == "APPROVE"
-        compiler.waiting["R2"].set()
-        await asyncio.sleep(0.01)
-        assert (await decide.handle(event(4, "TRANSFER")))[1]["decision"] == "DECLINE"
+def test_late_provider_result_cannot_activate_a_failed_update() -> None:
+    class ProviderCompiler(ControlledCompiler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.provider_reply = asyncio.get_running_loop().create_future()
 
-    asyncio.run(run())
-
-
-def test_acknowledged_update_that_later_fails_keeps_previous_rules() -> None:
-    async def run() -> None:
-        compiler = ControlledCompiler(waiting=("R2",), failing=("R2",))
-        decide = service(compiler, deadline=0.3)
-        assert await decide.handle(start(enabled=True)) == ACK
-        payload = update(2, "R2", "DECLINE")
-        assert await decide.handle(payload) == ACK
-        compiler.waiting["R2"].set()
-        await asyncio.sleep(0.01)
-        assert await decide.handle(payload) == ACK
-        assert (await decide.handle(event(3, "TRANSFER")))[1]["decision"] == "APPROVE"
-
-    asyncio.run(run())
-
-
-def test_provisional_draft_serves_money_events_while_compile_runs() -> None:
-    class DraftCompiler(ControlledCompiler):
-        def provisional(self, ruleset: Ruleset) -> CompiledRuleset | None:
+        async def compile(self, ruleset: Ruleset) -> CompiledRuleset:
+            self.started.put_nowait(ruleset.version)
+            await asyncio.shield(self.provider_reply)
             return CompiledRuleset(ruleset.version, ruleset.default_decision, ruleset.default_reason, ())
 
     async def run() -> None:
-        compiler = DraftCompiler(waiting=("R2",))
-        decide = service(compiler, deadline=0.3)
-        assert await decide.handle(start(enabled=True)) == ACK
-        assert await decide.handle(update(2, "R2", "DECLINE")) == ACK
-        assert (await decide.handle(event(3, "TRANSFER")))[1]["decision"] == "DECLINE"
-        assert not session_of(decide).rules.result.done()
-        compiler.waiting["R2"].set()
+        compiler = ProviderCompiler()
+        decide = service(compiler, compile_wait=0.04)
+        assert await decide.handle(start()) == ACK
+        payload = update(2, "R2", "DECLINE")
+        replacement = asyncio.create_task(decide.handle(payload))
+        assert await compiler.started.get() == "R2"
+        payment = asyncio.create_task(decide.handle(event(3, "TRANSFER")))
+        assert await replacement == COMPILATION_FAILED
+        assert (await payment)[1]["decision"] == "APPROVE"
+        compiler.provider_reply.set_result(None)
+        await asyncio.sleep(0)
+        assert await decide.handle(payload) == COMPILATION_FAILED
+        assert (await decide.handle(event(4, "TRANSFER")))[1]["decision"] == "APPROVE"
+        assert await decide.handle(update(5, "R3", "DECLINE")) == ACK
+        assert (await decide.handle(event(6, "TRANSFER")))[1]["decision"] == "DECLINE"
+
+    asyncio.run(run())
+
+
+def test_failed_response_serialization_changes_no_money_or_history() -> None:
+    async def run() -> None:
+        decide = service()
+        assert await decide.handle(start()) == ACK
+        payload = event(2, "TRANSFER")
+        with patch.object(DecideResponse, "body", side_effect=ValueError("response encoding failed")):
+            assert await decide.handle(payload) == (500, {"error": "INTERNAL"})
+        assert await decide.handle(payload) == (500, {"error": "INTERNAL"})
+        night = session_of(decide)
+        assert night.accounts["A-113"].available == 80000
+        assert 2 not in night.processed
+        assert 2 not in night.decisions
+        assert (await decide.handle(event(3, "TRANSFER")))[1]["balance_after"] == 65000
+
+    asyncio.run(run())
+
+
+def test_failed_durable_commit_changes_no_money_or_history() -> None:
+    class FailingLedger(InMemorySessionRepository):
+        def commit(self, session: NightSession, event: Event, *args: Any, **kwargs: Any) -> None:
+            if event.seq == 2:
+                raise SessionPersistenceError("controlled journal failure")
+            super().commit(session, event, *args, **kwargs)
+
+    async def run() -> None:
+        decide = service(repo=FailingLedger())
+        assert await decide.handle(start()) == ACK
+        assert await decide.handle(event(2, "TRANSFER")) == (503, {"error": "STORAGE_UNAVAILABLE"})
+        assert session_of(decide).accounts["A-113"].available == 80000
+        assert 2 not in session_of(decide).processed
+        assert (await decide.handle(event(3, "TRANSFER")))[1]["balance_after"] == 65000
+
+    asyncio.run(run())
+
+
+def test_session_boundaries_and_account_errors_are_non_consuming() -> None:
+    async def run() -> None:
+        decide = service()
+        invalid = (400, {"error": "INVALID_FIELD"})
+        assert await decide.handle(event(2, "SESSION_START")) == invalid
+        assert await decide.handle(start()) == ACK
+        valid = event(2, "TRANSFER")
+        wrong_owner = {**VALID_OF_EACH_TYPE["TRANSFER"]["customer"], "id": "C-other"}
+        assert await decide.handle(event(2, "TRANSFER", customer=wrong_owner)) == invalid
+        payee = {**VALID_OF_EACH_TYPE["TRANSFER"]["counterparty"], "account_id": "A-113"}
+        assert await decide.handle(event(2, "TRANSFER", rail="INTERNAL", counterparty=payee)) == invalid
+        assert await decide.handle(event(2, "TRANSFER", memo=chr(0xd800))) == invalid
+        reply = await decide.handle(valid)
+        assert reply[1]["balance_after"] == 65000
+        later = asyncio.create_task(decide.handle(event(4, "TRANSFER")))
+        await asyncio.sleep(0)
+        assert await decide.handle(event(3, "SESSION_END")) == ACK
+        assert await later == invalid
+        assert await decide.handle(event(4, "TRANSFER")) == invalid
+        assert await decide.handle(valid) == reply
+        assert session_of(decide).accounts["A-113"].available == 65000
 
     asyncio.run(run())

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
@@ -9,6 +10,10 @@ from app.schemas.enums import ActionType, Decision, ErrorCode, ReasonCode
 FactValue = StrictBool | StrictInt | StrictStr | None
 
 _OPTIONAL_KEYS: Final = ("balance_after", "facts", "explanation")
+
+
+def encode_http_body(body: dict[str, Any]) -> bytes:
+    return json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
 
 
 class ResponseModel(BaseModel):

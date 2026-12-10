@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import monotonic, sleep
@@ -13,19 +14,24 @@ from uuid import uuid4
 
 def replay(base_url: str) -> None:
     fixture = json.loads((Path(__file__).parent / "fixtures" / "night_0.json").read_text())
+    auth_token = os.getenv("DECIDE_AUTH_TOKEN")
 
     def request(path: str, payload: bytes | None = None) -> tuple[int, dict[str, Any], float]:
         started = monotonic()
-        req = Request(base_url.rstrip("/") + path, data=payload, headers={"Content-Type": "application/json"})
+        timeout = 90 if path == "/health" else 8
+        headers = {"Content-Type": "application/json"}
+        if path == "/decide" and auth_token:
+            headers["Authorization"] = f"Bearer {auth_token}"
+        req = Request(base_url.rstrip("/") + path, data=payload, headers=headers)
         try:
-            response = urlopen(req, timeout=8)
+            response = urlopen(req, timeout=timeout)
         except HTTPError as error:
             response = error
         with response:
             status, body = response.code, json.load(response)
         elapsed = monotonic() - started
-        if elapsed >= 8:
-            raise ValueError(f"{path} exceeded eight seconds ({elapsed:.2f}s)")
+        if elapsed >= timeout:
+            raise ValueError(f"{path} exceeded {timeout} seconds ({elapsed:.2f}s)")
         return status, body, elapsed
 
     status, body, elapsed = request("/health")

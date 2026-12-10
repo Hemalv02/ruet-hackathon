@@ -8,26 +8,19 @@ from typing import Any, Final
 from app.schemas.enums import AgeBand, Decision, EntryMode, EventType, Operator, Rail, ReasonCode, Segment, Verdict
 from app.schemas.keywords import ALL_KEYWORDS, FEATURES, keyword_type
 from app.schemas.rules import AllOf, AnyOf, CompiledRule, Condition, Leaf, NotOf, iter_leaves
+from app.services.compiler.bindings import (
+    BOUNDARIES,
+    BOUND_RE,
+    balance_bindings,
+    first_paid_bindings,
+    history_bindings,
+    text_bindings,
+)
 
 UNDEFINED_PREFIX: Final = "undefined."
 _UNDEFINED_RE: Final = re.compile(r"undefined\.[a-z0-9_]{1,64}")
 _QUOTED_RE: Final = re.compile(r"\"([^\"]*)\"|“([^”]*)”")
 _NUMBER_RE: Final = re.compile(r"(?<![\w\-.])-?\d+(?![\w.]\d)")
-_BOUNDARIES: Final = {
-    "at least": Operator.GTE,
-    "no more than": Operator.LTE,
-    "more than": Operator.GT,
-    "less than": Operator.LT,
-    "or more": Operator.GTE,
-    "or less": Operator.LTE,
-}
-_BOUND_RE: Final = re.compile(
-    r"\b(?P<prefix>no more than|at least|more than|less than)\s+(?:the number\s+)?(?P<right>-?\d+)\b"
-    r"|(?<![\w\-.])(?P<left>-?\d+)\b"
-    r"(?:\s*(?:%|(?:taka|percent|per cent|minutes?|hours?|days?|seconds?|times?|ago)\b))*"
-    r"\s+(?P<suffix>or more|or less)\b",
-    re.I,
-)
 _AMOUNT_PREFIX_RE: Final = re.compile(
     r"\b(?:the(?: current| requested| transaction| payment)?|this (?:event|payment|transfer)['’]s|its)"
     r" amount\s+(?:is\s+)?$",
@@ -127,6 +120,38 @@ def _groups(condition: Condition) -> Counter[type]:
     return counts
 
 
+def _typed_value(value: Any) -> Any:
+    if isinstance(value, list):
+        return frozenset((type(element), element) for element in value)
+    return type(value), value
+
+
+def _check_fact_bindings(text: str, plain: str, leaves: list[Leaf]) -> list[str]:
+    problems: list[str] = []
+    for expected in (*text_bindings(text), *balance_bindings(plain), *first_paid_bindings(plain)):
+        if not any(
+            leaf.fact == expected.fact
+            and leaf.op is expected.op
+            and _typed_value(leaf.value) == _typed_value(expected.value)
+            for leaf in leaves
+        ):
+            problems.append(f"the stated comparison must use {expected.fact} {expected.op.value}")
+    for binding in history_bindings(plain):
+        def matches(leaf: Leaf) -> bool:
+            right_fact = (
+                leaf.fact == binding.fact if binding.fact is not None else bool(_UNDEFINED_RE.fullmatch(leaf.fact))
+            )
+            if binding.operator is None:
+                return right_fact
+            return right_fact and leaf.op is binding.operator and leaf.value == binding.value
+
+        if not any(matches(leaf) for leaf in leaves):
+            fact = binding.fact or f"a missing fact for the unpublished {binding.minutes}-minute feature"
+            comparison = f" {binding.operator.value} {binding.value}" if binding.operator is not None else ""
+            problems.append(f"the described history feature must use {fact}{comparison}")
+    return problems
+
+
 def _check_condition_words(
     plain: str, rule: CompiledRule, leaves: list[Leaf], *, include_advisory: bool
 ) -> list[str]:
@@ -163,22 +188,17 @@ def _check_condition_words(
             if field == "amount":
                 amount_leaves.add(bound)
     text_bounds: Counter[tuple[Operator, int]] = Counter()
-    for match in _BOUND_RE.finditer(comparison_text):
+    for match in BOUND_RE.finditer(comparison_text):
         phrase = (match["prefix"] or match["suffix"]).lower()
         value = int(match["right"] or match["left"])
-        bound = (_BOUNDARIES[phrase], value)
+        bound = (BOUNDARIES[phrase], value)
         text_bounds[bound] += 1
         preceding = comparison_text[max(0, match.start() - 48):match.start()]
         if _AMOUNT_PREFIX_RE.search(preceding) and bound not in amount_leaves:
             problems.append(f"the amount comparison must use {bound[0].value} with {value}")
 
-    compiled_thresholds = {value for _, value in numeric_leaves}
     for (op, value), count in (text_bounds - numeric_leaves).items():
-        contradictory = (op, value) not in numeric_leaves and value in compiled_thresholds
-        if include_advisory or contradictory:
-            problems.append(f"the text requires {count} more {op.value} comparison(s) with {value}")
-    if not include_advisory:
-        return problems
+        problems.append(f"the text requires {count} more {op.value} comparison(s) with {value}")
 
     operators = Counter(leaf.op for leaf in leaves)
     operators[Operator.IS_MISSING] += sum(operator == "is_missing" for _, operator, _ in feature_filters)
@@ -255,6 +275,7 @@ def check_rule(text: str, rule: CompiledRule, *, include_advisory: bool = True) 
     for quote in missing_quotes:
         problems.append(f"the quoted text {json.dumps(quote)} must appear exactly as a string value")
 
+    problems.extend(_check_fact_bindings(text, plain, leaves))
     problems.extend(_check_condition_words(plain, rule, leaves, include_advisory=include_advisory))
 
     outcome = detect_outcome(text)
