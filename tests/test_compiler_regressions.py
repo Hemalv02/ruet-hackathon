@@ -804,12 +804,13 @@ def test_openai_translator_blocks_before_sending_another_large_request(tmp_path,
     assert asyncio.run(translator.translate(text)) == result
 
 
-def test_haiku_decodes_validated_postfix_rules_and_records_cost(tmp_path):
+def test_haiku_decodes_nested_json_conditions_and_records_cost(tmp_path):
     import httpx2
 
     amount = {"fact": "event.amount", "op": "gt", "value": 100}
-    postfix = translation([amount, {"all": 0}, {"any": 2}, {"not": True}])
-    expected = translation({"not": {"any": [amount, {"all": []}]}})
+    memo = {"fact": "event.memo", "op": "eq", "value": 'pay "now" ' + chr(92) + " ok"}
+    expected = translation({"not": {"any": [amount, {"all": [memo]}]}})
+    encoded = {**expected, "when": json.dumps(expected["when"])}
 
     async def respond(request):
         payload = json.loads(request.content)
@@ -817,7 +818,7 @@ def test_haiku_decodes_validated_postfix_rules_and_records_cost(tmp_path):
         assert payload["output_config"]["format"]["type"] == "json_schema"
         return httpx2.Response(200, json={
             "stop_reason": "end_turn",
-            "content": [{"type": "text", "text": json.dumps({"rule": postfix})}],
+            "content": [{"type": "text", "text": json.dumps({"rule": encoded})}],
             "usage": {"input_tokens": 100, "cache_read_input_tokens": 900, "output_tokens": 80},
         })
 
@@ -827,8 +828,10 @@ def test_haiku_decodes_validated_postfix_rules_and_records_cost(tmp_path):
             assert await AnthropicRuleTranslator(client, budget).translate("test rule") == expected
 
     asyncio.run(run())
-    with pytest.raises(TranslationError, match="invalid postfix group"):
-        unpack_rule(translation([amount, {"all": 2}]))
+    with pytest.raises(TranslationError, match="must be an object"):
+        unpack_rule({**expected, "when": "[]"})
+    with pytest.raises(TranslationError, match="not valid JSON"):
+        unpack_rule({**expected, "when": "{invalid}"})
 
 
 @pytest.mark.parametrize(

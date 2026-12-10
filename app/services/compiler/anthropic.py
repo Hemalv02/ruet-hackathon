@@ -17,24 +17,11 @@ from app.services.compiler.prompt import OUTPUT_SCHEMA, system_prompt, user_mess
 logger = logging.getLogger(__name__)
 HAIKU: Final = "claude-haiku-5-5"
 _MAX_OUTPUT: Final = 2048
-_LEAF = OUTPUT_SCHEMA["$defs"]["condition"]["anyOf"][0]
-_NODE = {
-    "anyOf": [
-        _LEAF,
-        *[
-            {"type": "object", "additionalProperties": False, "required": [group],
-             "properties": {group: {"type": "integer"}}}
-            for group in ("all", "any")
-        ],
-        {"type": "object", "additionalProperties": False, "required": ["not"],
-         "properties": {"not": {"type": "boolean", "enum": [True]}}},
-    ],
-}
 _RULE = {
     **OUTPUT_SCHEMA["properties"]["rule"],
     "properties": {
         **OUTPUT_SCHEMA["properties"]["rule"]["properties"],
-        "when": {"type": "array", "minItems": 1, "items": _NODE},
+        "when": {"type": "string", "description": "The nested condition object serialized as JSON."},
     },
 }
 _SINGLE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["rule"], "properties": {"rule": _RULE}}
@@ -45,41 +32,25 @@ _BATCH_SCHEMA = {
         "properties": {"index": {"type": "integer"}, "rule": _RULE},
     }}},
 }
-_POSTFIX = """
-For this response schema, encode the rule's when as a flat array in postfix order.
-Emit each leaf unchanged. For an all/any group first emit its children in order,
-then emit {"all": N} or {"any": N}, with N the number of children. For negation
-first emit its child, then {"not": true}. Empty groups have N=0. For example
-not(any(A, B)) becomes [A, B, {"any": 2}, {"not": true}], where A and B are the
-actual leaf objects. The rule's then and stop remain as in the examples.
-"""
+_CONDITION_FORMAT = (
+    "For this response schema, write the rule's when property as a string containing the same nested JSON "
+    "condition object shown in the examples. Do not change any operator, nesting, or value. For example, "
+    'to express the condition {"not":{"all":[]}}, the when property inside the rule object is '
+    + json.dumps({"when": json.dumps({"not": {"all": []}}, separators=(",", ":"))})
+    + ". The rule's then and stop remain as in the examples."
+)
 
 
 def unpack_rule(rule: Any) -> dict[str, Any]:
-    if not isinstance(rule, dict) or not isinstance(rule.get("when"), list):
-        raise TranslationError("rule has no postfix conditions")
-    stack = []
-    for node in rule["when"]:
-        if not isinstance(node, dict):
-            raise TranslationError("invalid postfix node")
-        if set(node) == {"fact", "op", "value"}:
-            stack.append(node)
-            continue
-        if node == {"not": True} and type(node.get("not")) is bool and stack:
-            stack.append({"not": stack.pop()})
-            continue
-        if len(node) == 1:
-            group, count = next(iter(node.items()))
-            if group in {"all", "any"} and type(count) is int and 0 <= count <= len(stack):
-                children = stack[-count:] if count else []
-                if count:
-                    del stack[-count:]
-                stack.append({group: children})
-                continue
-        raise TranslationError("invalid postfix group")
-    if len(stack) != 1:
-        raise TranslationError("postfix conditions must describe one root")
-    return {**rule, "when": stack.pop()}
+    if not isinstance(rule, dict) or not isinstance(rule.get("when"), str):
+        raise TranslationError("Anthropic did not return an encoded condition")
+    try:
+        condition = json.loads(rule["when"])
+    except (ValueError, RecursionError) as error:
+        raise TranslationError("Anthropic condition is not valid JSON") from error
+    if not isinstance(condition, dict):
+        raise TranslationError("Anthropic condition must be an object")
+    return {**rule, "when": condition}
 
 
 class AnthropicRuleTranslator:
@@ -116,7 +87,7 @@ class AnthropicRuleTranslator:
             "model": HAIKU,
             "max_tokens": _MAX_OUTPUT,
             "thinking": {"type": "disabled"},
-            "system": [{"type": "text", "text": system_prompt() + _POSTFIX, "cache_control": {"type": "ephemeral"}}],
+            "system": [{"type": "text", "text": system_prompt() + "\n\n" + _CONDITION_FORMAT, "cache_control": {"type": "ephemeral"}}],
             "messages": [{"role": "user", "content": message}],
             "output_config": {
                 "effort": effort if effort in {"low", "medium", "high"} else "medium",
