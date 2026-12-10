@@ -102,6 +102,47 @@ def test_night0_full_replay_matches_expected() -> None:
     assert results[6][1]["explanation"] == EXPECTED[6][1]["explanation"]
 
 
+@pytest.mark.parametrize(
+    ("hold_stops", "expected_decision", "expected_rules", "expected_reasons", "expected_freeze"),
+    [
+        (False, "DECLINE", ["A", "H", "D"], ["SOCIAL_ENGINEERING_SCAM", "ACCOUNT_TAKEOVER"], True),
+        (True, "HOLD", ["A", "H"], ["SOCIAL_ENGINEERING_SCAM"], False),
+    ],
+)
+def test_strongest_matching_decision_wins_until_a_match_stops_evaluation(
+    hold_stops: bool,
+    expected_decision: str,
+    expected_rules: list[str],
+    expected_reasons: list[str],
+    expected_freeze: bool,
+) -> None:
+    ruleset = Ruleset.from_json({
+        "version": "R",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {"id": "D", "priority": 20, "enabled": True, "text": "decline"},
+            {"id": "H", "priority": 10, "enabled": True, "text": "hold"},
+            {"id": "A", "priority": 10, "enabled": True, "text": "approve"},
+        ],
+    })
+    table = {
+        "approve": {"when": {"all": []}, "then": {"decision": "APPROVE", "reason": "NONE"}, "stop": False},
+        "hold": {
+            "when": {"all": []}, "then": {"decision": "HOLD", "reason": "SOCIAL_ENGINEERING_SCAM"}, "stop": hold_stops,
+        },
+        "decline": {
+            "when": {"all": []}, "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": True}, "stop": True,
+        },
+    }
+    compiled = asyncio.run(TableCompiler(table).compile(ruleset))
+    result = RuleEngine().run(compiled, lambda _: MISSING)
+
+    assert result.decision == expected_decision
+    assert result.matched_ids == expected_rules
+    assert result.reason_codes == expected_reasons
+    assert result.freeze == expected_freeze
+
+
 def test_night0_reverse_order_and_duplicates() -> None:
     async def run() -> dict[int, Any]:
         service = make_service()

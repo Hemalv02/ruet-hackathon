@@ -4,7 +4,8 @@ from collections.abc import Sequence
 from typing import Any
 
 from app.schemas.enums import DHAKA_TZ, EventType, MONEY_OUT_TYPES
-from app.schemas.events import MISSING, Event, get_path, is_json_int, parse_date
+from app.schemas.events import MISSING, Event, is_json_int, parse_date
+from app.schemas.history import EventHistory
 from app.schemas.keywords import BUILTIN_FACTS, EVENT_FIELDS, FEATURES, FeatureSpec
 from app.schemas.session import NightSession
 
@@ -16,7 +17,7 @@ def _typed(value: Any) -> tuple[str, Any]:
 class FactService:
     def value(self, name: str, event: Event, session: NightSession) -> Any:
         if name in EVENT_FIELDS:
-            return event.get(name.removeprefix("event."))
+            return event.direct_value(name.removeprefix("event."))
         if name in BUILTIN_FACTS:
             fact = BUILTIN_FACTS[name]
             if event.type not in fact.applies_to:
@@ -51,10 +52,9 @@ class FactService:
             case "counterparty.mins_since_beneficiary_add":
                 payee = data["counterparty"]["account_id"]
                 customer = event.customer_id
-                for past in reversed(session.history):
+                for past in reversed(session.history.for_key("customer.id", customer)):
                     if (
                         past.type is EventType.BENEFICIARY_ADD
-                        and past.customer_id == customer
                         and past.data["beneficiary"]["account_id"] == payee
                     ):
                         return (event.ts_epoch - past.ts_epoch) // 60
@@ -87,15 +87,17 @@ class FactService:
             return False
         return self._passes_filter(spec, candidate)
 
-    def feature(self, spec: FeatureSpec, event: Event, history: Sequence[Event]) -> Any:
+    def feature(self, spec: FeatureSpec, event: Event, history: EventHistory | Sequence[Event]) -> Any:
         key_value = event.get(spec.key)
         if key_value is MISSING:
             return MISSING
         now = event.ts_epoch
+        indexed = isinstance(history, EventHistory)
 
         if spec.kind in ("latest", "mins_since"):
-            for past in reversed(history):
-                if self._qualifies(spec, past, key_value):
+            candidates = history.for_key(spec.key, key_value) if indexed else history
+            for past in reversed(candidates):
+                if self._matches(spec, past, key_value, indexed):
                     if spec.kind == "mins_since":
                         return (now - past.ts_epoch) // 60
                     assert spec.value_path is not None
@@ -104,10 +106,15 @@ class FactService:
 
         assert spec.window_min is not None
         start = now - spec.window_min * 60
+        candidates = (
+            history.in_window(spec.key, key_value, start, now)
+            if indexed
+            else (past for past in history if start <= past.ts_epoch <= now)
+        )
         matched = [
             past
-            for past in history
-            if start <= past.ts_epoch <= now and self._qualifies(spec, past, key_value)
+            for past in candidates
+            if self._matches(spec, past, key_value, indexed)
         ]
         if spec.include_current and self._qualifies(spec, event, key_value):
             matched.append(event)
@@ -125,6 +132,11 @@ class FactService:
                 amounts = [a for e in matched if is_json_int(a := e.get("amount"))]
                 return max(amounts) if amounts else MISSING
         return MISSING
+
+    def _matches(self, spec: FeatureSpec, past: Event, key_value: Any, indexed: bool) -> bool:
+        if indexed:
+            return past.type in spec.types and self._passes_filter(spec, past)
+        return self._qualifies(spec, past, key_value)
 
     def facts_for(self, names: Sequence[str], event: Event, session: NightSession) -> dict[str, Any]:
         return {name: self.value(name, event, session) for name in names}

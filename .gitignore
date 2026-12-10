@@ -9,6 +9,8 @@ data/
 .ruff_cache/
 dist/
 *.md
+!README.md
+!JUDGEMENT_CALLS.md
 .DS_Store
 *.zip
 problem_set/

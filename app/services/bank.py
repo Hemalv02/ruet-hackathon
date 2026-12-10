@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from app.schemas.enums import Decision, EventType, Rail, ReasonCode, Verdict
@@ -27,20 +28,28 @@ class BankService:
         self.engine = engine
 
     def money_event(self, session: NightSession, event: Event, live: LiveRules) -> DecideResponse:
+        response = self.pre_rule_response(session, event)
+        if response is None:
+            response = self.evaluate_money_out(session, event, live)
+        assert response is not None
+        return response
+
+    def pre_rule_response(self, session: NightSession, event: Event) -> DecideResponse | None:
         account = session.accounts[event.data["account_id"]]
         amount: int = event.data["amount"]
 
         if event.is_money_in:
-            account.available += amount
-            session.decisions[event.seq] = Decision.APPROVE
-            return DecideResponse(
+            response = DecideResponse(
                 decision=Decision.APPROVE,
                 reason_codes=[ReasonCode.NONE],
                 matched_rules=[],
                 actions=[],
-                balance_after=account.available,
+                balance_after=account.available + amount,
                 explanation=f"APPROVE: {event.type.value} of {amount} credited to {account.account_id}; no rules.",
             )
+            account.available += amount
+            session.decisions[event.seq] = Decision.APPROVE
+            return response
 
         if account.frozen:
             return self._system_decline(session, event, ReasonCode.ACCOUNT_FROZEN, f"{account.account_id} is frozen")
@@ -51,13 +60,23 @@ class BankService:
                 ReasonCode.INSUFFICIENT_FUNDS,
                 f"available balance {account.available} is lower than the amount {amount}",
             )
+        return None
 
+    def evaluate_money_out(
+        self,
+        session: NightSession,
+        event: Event,
+        live: LiveRules,
+        *,
+        can_apply: Callable[[], bool] | None = None,
+    ) -> DecideResponse | None:
+        account = session.accounts[event.data["account_id"]]
+        amount: int = event.data["amount"]
         compiled = live.compiled
         facts: dict[str, Any] = {}
         if compiled is None:
             assert live.ruleset is not None
             result = EngineResult(live.ruleset.default_decision, [live.ruleset.default_reason])
-            fact_names: list[str] = []
         else:
             cache: dict[str, Any] = {}
 
@@ -75,6 +94,7 @@ class BankService:
         decision = result.decision
         reason_codes = list(result.reason_codes)
         note = ""
+        hold_hour: str | None = None
         if decision is Decision.HOLD:
             hour = dhaka_hour_key(event.ts)
             used = session.holds_used_by_hour.get(hour, 0)
@@ -83,43 +103,45 @@ class BankService:
                 reason_codes = [ReasonCode.HOLD_CAPACITY_EXCEEDED]
                 note = f"; hold capacity {session.config.hold_capacity_per_hour} for hour {hour} used up"
             else:
-                session.holds_used_by_hour[hour] = used + 1
+                hold_hour = hour
 
-        actions: list[FreezeAction] = []
-        if decision is Decision.DECLINE and result.freeze:
-            account.frozen = True
-            actions.append(FreezeAction(account_id=account.account_id))
-
-        internal_to = (
+        freeze = decision is Decision.DECLINE and result.freeze
+        internal_id = (
             event.data["counterparty"]["account_id"]
             if event.type is EventType.TRANSFER and event.data["rail"] == Rail.INTERNAL
             else None
         )
-        if decision is Decision.APPROVE:
-            account.available -= amount
-            if internal_to is not None:
-                session.accounts[internal_to].available += amount
-        elif decision is Decision.HOLD:
-            account.available -= amount
-            session.holds[event.seq] = HoldState(event.seq, account.account_id, amount, internal_to)
-
-        session.decisions[event.seq] = decision
+        receiver = session.accounts[internal_id] if decision is Decision.APPROVE and internal_id is not None else None
+        balance_after = account.available
+        if decision in {Decision.APPROVE, Decision.HOLD} and receiver is not account:
+            balance_after -= amount
         response = DecideResponse(
             decision=decision,
             reason_codes=reason_codes,
             matched_rules=result.matched_ids,
-            actions=actions,
-            balance_after=account.available,
+            actions=[FreezeAction(account_id=account.account_id)] if freeze else [],
+            balance_after=balance_after,
             facts=facts,
             explanation="",
         )
         response.explanation = self._explain(response, note)
+
+        if can_apply is not None and not can_apply():
+            return None
+        account.available = balance_after
+        if freeze:
+            account.frozen = True
+        if receiver is not None and receiver is not account:
+            receiver.available += amount
+        if hold_hour is not None:
+            session.holds_used_by_hour[hold_hour] = session.holds_used_by_hour.get(hold_hour, 0) + 1
+            session.holds[event.seq] = HoldState(event.seq, account.account_id, amount, internal_id)
+        session.decisions[event.seq] = decision
         return response
 
     def _system_decline(self, session: NightSession, event: Event, reason: ReasonCode, why: str) -> DecideResponse:
         account = session.accounts[event.data["account_id"]]
-        session.decisions[event.seq] = Decision.DECLINE
-        return DecideResponse(
+        response = DecideResponse(
             decision=Decision.DECLINE,
             reason_codes=[reason],
             matched_rules=[],
@@ -127,6 +149,8 @@ class BankService:
             balance_after=account.available,
             explanation=f"DECLINE ({reason.value}): {why}.",
         )
+        session.decisions[event.seq] = Decision.DECLINE
+        return response
 
     def _explain(self, response: DecideResponse, note: str) -> str:
         reasons = ", ".join(r.value for r in response.reason_codes)

@@ -5,15 +5,10 @@ import hashlib
 import json
 import logging
 import os
-import re
 from pathlib import Path
 from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
-
-
-def normalize_text(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip()
 
 
 class RuleCacheRepository(Protocol):
@@ -28,7 +23,7 @@ class InMemoryRuleCache:
         self._entries: dict[str, dict[str, Any]] = {}
 
     def key(self, text: str) -> str:
-        return hashlib.sha256(f"{self.namespace}\n{normalize_text(text)}".encode()).hexdigest()
+        return hashlib.sha256(f"{self.namespace}\n{text}".encode()).hexdigest()
 
     def get(self, text: str) -> dict[str, Any] | None:
         return self._entries.get(self.key(text))
@@ -62,7 +57,7 @@ class FileRuleCache(InMemoryRuleCache):
         if self._entries.get(key) == rule:
             return
         super().put(text, rule)
-        line = json.dumps({"key": key, "text": normalize_text(text), "rule": rule}, ensure_ascii=False) + "\n"
+        line = json.dumps({"key": key, "text": text, "rule": rule}, ensure_ascii=False) + "\n"
         try:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)

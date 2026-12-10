@@ -387,6 +387,30 @@ def get_path(obj: Mapping[str, Any], path: str) -> Any:
     return MISSING if current is None else current
 
 
+def _declared_fields(obj: Mapping[str, Any], fields: Mapping[str, FieldSpec]) -> dict[str, Any]:
+    return {name: _declared_value(obj[name], spec) for name, spec in fields.items() if name in obj}
+
+
+def _declared_value(value: Any, spec: FieldSpec) -> Any:
+    if spec.fields is not None:
+        return _declared_fields(value, spec.fields)
+    if spec.item is not None:
+        return [_declared_value(item, spec.item) for item in value]
+    return value
+
+
+def event_data(obj: Mapping[str, Any], event_type: EventType) -> dict[str, Any]:
+    data = _declared_fields(obj, ENVELOPE | EVENT_SPECS[event_type])
+    data["type"] = obj["type"]
+
+    # The feature table names these fields even though the request schema does not require them here.
+    if event_type is EventType.LOGIN and is_json_int(amount := obj.get("amount")):
+        data["amount"] = amount
+    if event_type is EventType.MFS_CASHOUT and isinstance(device_id := obj.get("device_id"), str):
+        data["device_id"] = device_id
+    return data
+
+
 def canonical_payload(obj: Mapping[str, Any]) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -431,6 +455,11 @@ class Event:
 
     def get(self, path: str) -> Any:
         return get_path(self.data, path)
+
+    def direct_value(self, path: str) -> Any:
+        if path == "type" or path.split(".", 1)[0] in EVENT_SPECS[self.type]:
+            return self.get(path)
+        return MISSING
 
     def payload_key(self) -> str:
         return canonical_payload(self.data)

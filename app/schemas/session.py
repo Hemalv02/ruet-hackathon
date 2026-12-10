@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from app.schemas.enums import DHAKA_TZ, Decision
 from app.schemas.events import Event, parse_timestamp
+from app.schemas.history import EventHistory
 from app.schemas.rules import CompiledRuleset, Ruleset
 
 
@@ -65,9 +67,13 @@ class LiveRules:
 
 
 @dataclass(slots=True)
-class CompileOutcome:
-    live: LiveRules
-    ok: bool
+class RuleActivation:
+    seq: int
+    ruleset: Ruleset
+    previous: RuleActivation | None
+    result: asyncio.Future[CompiledRuleset | None]
+    task: asyncio.Task[CompiledRuleset | None] | None = None
+    soft_timer: asyncio.TimerHandle | None = None
 
 
 @dataclass(slots=True)
@@ -75,7 +81,9 @@ class PendingEvent:
     event: Event
     payload_key: str
     future: asyncio.Future[tuple[int, dict[str, Any]]]
-    arrived: float
+    deadline: float
+    deadline_timer: asyncio.TimerHandle | None = None
+    activation: RuleActivation | None = None
 
 
 @dataclass(slots=True)
@@ -83,23 +91,21 @@ class NightSession:
     session_id: str
     config: SessionConfig
     accounts: dict[str, AccountState]
-    rules: asyncio.Task[CompileOutcome] | None = None
-    compiling: Ruleset | None = None
-    last_live: LiveRules | None = None
+    rules: RuleActivation | None = None
     next_seq: int = 1
     responses: dict[int, StoredResponse] = field(default_factory=dict)
+    outstanding: dict[int, PendingEvent] = field(default_factory=dict)
     pending: dict[int, PendingEvent] = field(default_factory=dict)
-    resolving: dict[int, PendingEvent] = field(default_factory=dict)
-    gap_started: float | None = None
-    given_up: set[int] = field(default_factory=set)
-    history: list[Event] = field(default_factory=list)
+    ready: deque[PendingEvent] = field(default_factory=deque)
+    history: EventHistory = field(default_factory=EventHistory)
     processed: dict[int, Event] = field(default_factory=dict)
     decisions: dict[int, Decision] = field(default_factory=dict)
     holds: dict[int, HoldState] = field(default_factory=dict)
     holds_used_by_hour: dict[str, int] = field(default_factory=dict)
     confirmed_fraud_payees: set[str] = field(default_factory=set)
-    gap_timer: asyncio.Task[None] | None = field(default=None, repr=False)
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    gap_seq: int | None = None
+    gap_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
+    worker: asyncio.Task[None] | None = field(default=None, repr=False)
 
     @property
     def account_ids(self) -> frozenset[str]:

@@ -2,21 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from typing import Any, Protocol
 
 from app.repositories.sessions import SessionRepository
-from app.schemas.enums import ErrorCode, EventType
+from app.schemas.enums import RULESET_TYPES, ErrorCode, EventType
 from app.schemas.errors import ContractError
 from app.schemas.events import Event
 from app.schemas.responses import ACK_BODY
 from app.schemas.rules import CompiledRuleset, Ruleset
 from app.schemas.session import (
     AccountState,
-    CompileOutcome,
     LiveRules,
     NightSession,
     PendingEvent,
+    RuleActivation,
     SessionConfig,
     StoredResponse,
 )
@@ -64,7 +63,7 @@ class DecideService:
         self._background: set[asyncio.Task[Any]] = set()
 
     async def handle(self, raw: bytes) -> Reply:
-        arrived = time.monotonic()
+        arrived = asyncio.get_running_loop().time()
         try:
             event = self.validator.parse(raw)
         except ContractError as error:
@@ -76,23 +75,15 @@ class DecideService:
                 return _error(ErrorCode.UNKNOWN_SESSION)
             session = self.repository.add(self._new_session(event))
 
-        async with session.lock:
-            admitted = self._admit(session, event, arrived)
-            if not isinstance(admitted, asyncio.Future):
-                return admitted
-            if event.seq == session.next_seq:
-                await self._drain(session)
-            self._watch_gap(session)
-
-        remaining = self.response_deadline_seconds - (time.monotonic() - arrived)
-        try:
-            return await asyncio.wait_for(asyncio.shield(admitted), max(0.05, remaining))
-        except TimeoutError:
-            logger.warning(
-                "Event not answered in time",
-                extra={"fields": {"session_id": event.session_id, "seq": event.seq}},
-            )
-            return 503, {"error": "TIMEOUT"}
+        # Admission runs on the event loop without awaiting the ledger worker.
+        # A request arriving after a gap deadline cannot fill it before its timer runs.
+        while session.gap_timer is not None and session.gap_timer.when() <= arrived:
+            self._skip_gap(session, session.gap_timer.when())
+        admitted = self._admit(session, event, arrived)
+        if not isinstance(admitted, asyncio.Future):
+            return admitted
+        self._advance(session, arrived)
+        return await asyncio.shield(admitted)
 
     def _new_session(self, event: Event) -> NightSession:
         config = event.data["config"]
@@ -112,89 +103,123 @@ class DecideService:
             if stored.payload_key != payload_key:
                 return _error(ErrorCode.PAYLOAD_MISMATCH)
             return stored.status, stored.body
-        for waiting in (session.pending.get(event.seq), session.resolving.get(event.seq)):
-            if waiting is not None:
-                if waiting.payload_key != payload_key:
-                    return _error(ErrorCode.PAYLOAD_MISMATCH)
-                return waiting.future
-        if event.seq < session.next_seq or event.seq in session.given_up:
+        waiting = session.outstanding.get(event.seq)
+        if waiting is not None:
+            if waiting.payload_key != payload_key:
+                return _error(ErrorCode.PAYLOAD_MISMATCH)
+            return waiting.future
+        if event.seq < session.next_seq:
             return _error(ErrorCode.STALE_SEQ)
         if problem := self.validator.account_error(event, session.account_ids):
             return problem.status, problem.body()
 
-        future: asyncio.Future[Reply] = asyncio.get_running_loop().create_future()
-        session.pending[event.seq] = PendingEvent(event, payload_key, future, arrived)
+        loop = asyncio.get_running_loop()
+        item = PendingEvent(event, payload_key, loop.create_future(), arrived + self.response_deadline_seconds)
+        item.deadline_timer = loop.call_at(item.deadline, self._expire, session, item)
+        session.outstanding[event.seq] = item
+        session.pending[event.seq] = item
         self._prewarm(event)
-        return future
+        return item.future
 
     def _prewarm(self, event: Event) -> None:
-        if self.compiler is None or event.type not in (EventType.SESSION_START, EventType.RULES_UPDATE):
+        if self.compiler is None or event.type not in RULESET_TYPES:
             return
-        source = event.data["config"]["rules"] if event.type is EventType.SESSION_START else event.data["rules"]
         try:
-            self.compiler.prewarm(Ruleset.from_json(source))
+            self.compiler.prewarm(self._ruleset(event))
         except Exception:
             logger.exception("Rule prewarm failed")
 
-    async def _drain(self, session: NightSession) -> None:
+    @staticmethod
+    def _ruleset(event: Event) -> Ruleset:
+        source = event.data["config"]["rules"] if event.type is EventType.SESSION_START else event.data["rules"]
+        return Ruleset.from_json(source)
+
+    def _advance(self, session: NightSession, now: float) -> None:
+        # Queue every contiguous event even while an earlier event is waiting on rules.
         while session.next_seq in session.pending:
-            item = session.pending.pop(session.next_seq)
+            session.ready.append(session.pending.pop(session.next_seq))
             session.next_seq += 1
-            try:
-                await self._process(session, item)
-            except Exception:
-                logger.exception(
-                    "Event processing failed",
-                    extra={"fields": {"session_id": session.session_id, "seq": item.event.seq}},
-                )
-                if not item.future.done():
-                    self._resolve(session, item, (500, {"error": "INTERNAL"}), store=False)
-        session.gap_started = time.monotonic() if session.pending else None
-
-    def _watch_gap(self, session: NightSession) -> None:
-        if not session.pending:
-            session.gap_started = None
+        if session.ready and session.worker is None:
+            session.worker = self._spawn(self._drain(session))
+        gap_seq = session.next_seq if session.pending else None
+        if gap_seq == session.gap_seq:
             return
-        if session.gap_started is None:
-            session.gap_started = time.monotonic()
-        if session.gap_timer is None or session.gap_timer.done():
-            session.gap_timer = self._spawn(self._gap_loop(session))
+        if session.gap_timer is not None:
+            session.gap_timer.cancel()
+        session.gap_seq = gap_seq
+        session.gap_timer = None
+        if gap_seq is not None:
+            deadline = now + session.config.gap_timeout_ms / 1000
+            session.gap_timer = asyncio.get_running_loop().call_at(deadline, self._skip_gap, session, deadline)
 
-    async def _gap_loop(self, session: NightSession) -> None:
-        timeout = session.config.gap_timeout_ms / 1000
-        while True:
-            async with session.lock:
-                if not session.pending or session.gap_started is None:
-                    session.gap_started = None
-                    return
-                wait = session.gap_started + timeout - time.monotonic()
-                if wait <= 0:
-                    first = min(session.pending)
-                    for seq in range(session.next_seq, first):
-                        session.given_up.add(seq)
-                    session.next_seq = max(session.next_seq, first)
-                    await self._drain(session)
+    def _skip_gap(self, session: NightSession, deadline: float) -> None:
+        timer = session.gap_timer
+        if timer is None or timer.when() != deadline:
+            return
+        timer.cancel()
+        session.gap_timer = None
+        session.gap_seq = None
+        session.next_seq = min(session.pending)
+        self._advance(session, deadline)
+
+    async def _drain(self, session: NightSession) -> None:
+        try:
+            while session.ready:
+                item = session.ready.popleft()
+                if not self._can_process(session, item):
                     continue
-            await asyncio.sleep(wait)
+                try:
+                    await self._process(session, item)
+                except Exception:
+                    logger.exception(
+                        "Event processing failed",
+                        extra={"fields": {"session_id": session.session_id, "seq": item.event.seq}},
+                    )
+                    self._resolve(session, item, (500, {"error": "INTERNAL"}))
+                if session.ready:
+                    await asyncio.sleep(0)
+        finally:
+            session.worker = None
+
+    def _can_process(self, session: NightSession, item: PendingEvent) -> bool:
+        if item.future.done():
+            return False
+        if asyncio.get_running_loop().time() >= item.deadline:
+            self._expire(session, item)
+            return False
+        return True
+
+    def _expire(self, session: NightSession, item: PendingEvent) -> None:
+        if item.future.done():
+            return
+        if item.activation is not None:
+            self._finish_pending_compile(session, item.activation)
+            return
+        logger.warning(
+            "Event not answered in time",
+            extra={"fields": {"session_id": session.session_id, "seq": item.event.seq}},
+        )
+        self._resolve(session, item, (503, {"error": "TIMEOUT"}))
 
     async def _process(self, session: NightSession, item: PendingEvent) -> None:
         event = item.event
-        if event.type in (EventType.SESSION_START, EventType.RULES_UPDATE):
-            source = event.data["config"]["rules"] if event.type is EventType.SESSION_START else event.data["rules"]
-            previous = session.rules
-            ruleset = Ruleset.from_json(source)
-            task = self._spawn(self._compile(ruleset, previous))
-            session.rules = task
-            session.compiling = ruleset
-            task.add_done_callback(lambda done: self._remember_live(session, done))
+        if event.type in RULESET_TYPES:
+            ruleset = self._ruleset(event)
             self._record(session, event)
-            session.resolving[event.seq] = item
-            self._spawn(self._answer_ruleset(session, item, task))
+            self._start_ruleset(session, item, ruleset)
             return
 
         if event.is_money:
-            live = await self._live_rules(session, item)
-            response = self.bank.money_event(session, event, live)
+            response = self.bank.pre_rule_response(session, event)
+            if response is None:
+                live = await self._live_rules(session, item)
+                if not self._can_process(session, item):
+                    return
+                response = self.bank.evaluate_money_out(
+                    session, event, live, can_apply=lambda: self._can_process(session, item)
+                )
+                if response is None:
+                    return
             self._record(session, event)
             self._resolve(session, item, (200, response.body()))
             return
@@ -204,70 +229,112 @@ class DecideService:
         self._record(session, event)
         self._resolve(session, item, _ack())
 
-    def _remember_live(self, session: NightSession, done: asyncio.Task[CompileOutcome]) -> None:
-        if not done.cancelled() and done.exception() is None:
-            session.last_live = done.result().live
-
     def _record(self, session: NightSession, event: Event) -> None:
         session.history.append(event)
         session.processed[event.seq] = event
 
-    def _resolve(self, session: NightSession, item: PendingEvent, reply: Reply, store: bool = True) -> None:
-        if store:
-            session.responses[item.event.seq] = StoredResponse(item.payload_key, reply[0], reply[1])
-        session.resolving.pop(item.event.seq, None)
-        if not item.future.done():
-            item.future.set_result(reply)
+    def _resolve(self, session: NightSession, item: PendingEvent, reply: Reply) -> None:
+        if item.future.done():
+            return
+        if item.deadline_timer is not None:
+            item.deadline_timer.cancel()
+            item.deadline_timer = None
+        session.responses[item.event.seq] = StoredResponse(item.payload_key, reply[0], reply[1])
+        session.outstanding.pop(item.event.seq, None)
+        item.future.set_result(reply)
 
     async def _live_rules(self, session: NightSession, item: PendingEvent) -> LiveRules:
-        assert session.rules is not None
-        budget = self.response_deadline_seconds - 0.6 - (time.monotonic() - item.arrived)
-        try:
-            outcome = await asyncio.wait_for(asyncio.shield(session.rules), max(0.0, budget))
-            return outcome.live
-        except TimeoutError:
-            pass
-        ruleset = session.compiling
-        draft = self.compiler.provisional(ruleset) if self.compiler is not None and ruleset is not None else None
-        logger.warning(
-            "Rules still compiling at the event deadline",
-            extra={"fields": {"session_id": session.session_id, "seq": item.event.seq, "provisional": draft is not None}},
-        )
-        if draft is not None:
-            return LiveRules(ruleset, draft)
-        return session.last_live or LiveRules(ruleset, None)
+        activation = session.rules
+        assert activation is not None
+        commit_margin = min(0.6, self.response_deadline_seconds / 4)
+        compile_until = item.deadline - commit_margin
+        while True:
+            if not activation.result.done():
+                try:
+                    async with asyncio.timeout_at(compile_until):
+                        await asyncio.shield(activation.result)
+                except TimeoutError:
+                    self._finish_pending_compile(session, activation)
+            compiled = activation.result.result()
+            if compiled is not None or activation.previous is None:
+                return LiveRules(activation.ruleset, compiled)
+            activation = activation.previous
 
-    async def _compile(self, ruleset: Ruleset, previous: asyncio.Task[CompileOutcome] | None) -> CompileOutcome:
+    def _start_ruleset(self, session: NightSession, item: PendingEvent, ruleset: Ruleset) -> None:
+        loop = asyncio.get_running_loop()
+        activation = RuleActivation(item.event.seq, ruleset, session.rules, loop.create_future())
+        item.activation = session.rules = activation
+        if not ruleset.evaluation_order():
+            self._settle_ruleset(
+                session,
+                activation,
+                CompiledRuleset(ruleset.version, ruleset.default_decision, ruleset.default_reason, ()),
+            )
+            return
+        task = self._spawn(self._compile(ruleset))
+        activation.task = task
+
+        def complete(done: asyncio.Task[CompiledRuleset | None]) -> None:
+            if not done.cancelled():
+                self._settle_ruleset(session, activation, done.result())
+
+        task.add_done_callback(complete)
+        soft_deadline = item.deadline - self.response_deadline_seconds + self.compile_wait_seconds
+        if soft_deadline < item.deadline:
+            activation.soft_timer = loop.call_at(soft_deadline, self._try_provisional, session, activation)
+
+    async def _compile(self, ruleset: Ruleset) -> CompiledRuleset | None:
         try:
             if self.compiler is None:
                 raise RuntimeError("no rule compiler configured")
-            compiled = await self.compiler.compile(ruleset)
-            return CompileOutcome(LiveRules(ruleset, compiled), ok=True)
+            return await self.compiler.compile(ruleset)
         except Exception as error:
             logger.warning(
                 "Ruleset compilation failed",
                 extra={"fields": {"version": ruleset.version, "error": f"{type(error).__name__}: {error}"}},
             )
-            if previous is None:
-                return CompileOutcome(LiveRules(ruleset, None), ok=False)
-            prior = await asyncio.shield(previous)
-            return CompileOutcome(prior.live, ok=False)
+            return None
 
-    async def _answer_ruleset(
-        self, session: NightSession, item: PendingEvent, task: asyncio.Task[CompileOutcome]
-    ) -> None:
-        budget = self.compile_wait_seconds - (time.monotonic() - item.arrived)
-        reply: Reply = _ack()
+    def _try_provisional(self, session: NightSession, activation: RuleActivation) -> None:
+        if activation.result.done() or self.compiler is None:
+            return
         try:
-            outcome = await asyncio.wait_for(asyncio.shield(task), max(0.0, budget))
-            if not outcome.ok:
-                reply = _error(ErrorCode.COMPILATION_FAILED)
-        except TimeoutError:
-            logger.warning(
-                "Ruleset still compiling; answered ACK",
-                extra={"fields": {"session_id": session.session_id, "seq": item.event.seq}},
-            )
-        self._resolve(session, item, reply)
+            draft = self.compiler.provisional(activation.ruleset)
+        except Exception:
+            logger.exception("Could not read provisional rules")
+            return
+        if draft is not None:
+            self._settle_ruleset(session, activation, draft)
+
+    def _finish_pending_compile(self, session: NightSession, activation: RuleActivation) -> None:
+        if activation.result.done():
+            return
+        task = activation.task
+        if task is not None and task.done() and not task.cancelled():
+            self._settle_ruleset(session, activation, task.result())
+        else:
+            self._try_provisional(session, activation)
+            if not activation.result.done():
+                logger.warning(
+                    "Ruleset unavailable at the deadline",
+                    extra={"fields": {"session_id": session.session_id, "seq": activation.seq}},
+                )
+                self._settle_ruleset(session, activation, None)
+
+    def _settle_ruleset(
+        self, session: NightSession, activation: RuleActivation, compiled: CompiledRuleset | None
+    ) -> None:
+        if activation.result.done():
+            return
+        activation.result.set_result(compiled)
+        if activation.soft_timer is not None:
+            activation.soft_timer.cancel()
+            activation.soft_timer = None
+        if activation.task is not None and not activation.task.done():
+            activation.task.cancel()
+        activation.task = None
+        reply = _ack() if compiled is not None else _error(ErrorCode.COMPILATION_FAILED)
+        self._resolve(session, session.outstanding[activation.seq], reply)
 
     def _spawn(self, coroutine: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coroutine)

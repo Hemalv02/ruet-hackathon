@@ -8,7 +8,6 @@ from openai import AsyncOpenAI
 from app.services.compiler.prompt import OUTPUT_SCHEMA, PROMPT_VERSION, system_prompt, user_message
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high"]
-MAX_RULE_TEXT_CHARS = 6000
 
 
 class TranslationError(Exception):
@@ -47,8 +46,6 @@ class OpenAIRuleTranslator:
         effort: ReasoningEffort | None = None,
         model: str | None = None,
     ) -> dict[str, Any]:
-        if len(text) > MAX_RULE_TEXT_CHARS:
-            raise TranslationError("rule text too long")
         try:
             response = await self.client.responses.create(
                 model=model or self.model,

@@ -13,6 +13,49 @@ UNDEFINED_PREFIX: Final = "undefined."
 _UNDEFINED_RE: Final = re.compile(r"undefined\.[a-z0-9_]{1,64}")
 _QUOTED_RE: Final = re.compile(r"\"([^\"]*)\"|“([^”]*)”")
 _NUMBER_RE: Final = re.compile(r"(?<![\w\-.])-?\d+(?![\w.]\d)")
+_BOUNDARIES: Final = {
+    "at least": Operator.GTE,
+    "no more than": Operator.LTE,
+    "more than": Operator.GT,
+    "less than": Operator.LT,
+    "or more": Operator.GTE,
+    "or less": Operator.LTE,
+}
+_BOUND_RE: Final = re.compile(
+    r"\b(?P<prefix>no more than|at least|more than|less than)\s+(?:the number\s+)?(?P<right>-?\d+)\b"
+    r"|(?<![\w\-.])(?P<left>-?\d+)\b"
+    r"(?:\s*(?:%|(?:taka|percent|per cent|minutes?|hours?|days?|seconds?|times?|ago)\b))*"
+    r"\s+(?P<suffix>or more|or less)\b",
+    re.I,
+)
+_AMOUNT_PREFIX_RE: Final = re.compile(r"\b(?:the|this event's|its) amount\s+(?:is\s+)?$", re.I)
+_AGE_RE: Final = re.compile(
+    r"\b(?:aged|age band(?: is)?)\s+(?:from\s+)?(?:(?P<older>60\s*(?:\+|or more\b|or older\b))"
+    r"|(?P<minimum>18|26|36|46)\s*(?:[-–—]|to\s+|through\s+)(?P<maximum>25|35|45|59)\b)",
+    re.I,
+)
+_OPERATOR_PHRASES: Final = {
+    Operator.EQ: re.compile(r"\b(?:is equal to|equals)\b", re.I),
+    Operator.NEQ: re.compile(r"\b(?:is not equal to|is something other than)\b", re.I),
+    Operator.IN: re.compile(r"\bis one of\b", re.I),
+    Operator.NOT_IN: re.compile(r"\bis none of\b", re.I),
+    Operator.CONTAINS_ANY: re.compile(r"\bcontains any of these\b", re.I),
+    Operator.IS_MISSING: re.compile(r"\bis missing or null\b", re.I),
+}
+_NOT_RE: Final = re.compile(r"\bit is not the case that\b", re.I)
+_GROUP_PHRASES: Final = {
+    AllOf: re.compile(
+        r"\b(?:all of these(?: conditions)?\s*:|all of an empty list of conditions\b)"
+        r"|^\s*if\s+(?:it is not the case that\s+)?both\b(?!\s+(?:of|ends?)\b)",
+        re.I,
+    ),
+    AnyOf: re.compile(
+        r"\b(?:any one of these(?: conditions)?\s*:|any of an empty list of conditions\b)"
+        r"|^\s*if\s+(?:it is not the case that\s+)?either\b",
+        re.I,
+    ),
+    NotOf: _NOT_RE,
+}
 _ENUM_VALUES: Final = frozenset(
     {v.value for enum in (Rail, Segment, AgeBand, EntryMode, Verdict, EventType) for v in enum}
 )
@@ -67,9 +110,83 @@ def detect_outcome(text: str) -> dict[str, Any]:
     }
 
 
+def _groups(condition: Condition) -> Counter[type]:
+    counts: Counter[type] = Counter()
+    match condition:
+        case NotOf(child):
+            counts.update(_groups(child))
+            counts[NotOf] += 1
+        case AllOf(children) | AnyOf(children):
+            for child in children:
+                counts.update(_groups(child))
+            counts[type(condition)] += 1
+    return counts
+
+
+def _check_condition_words(plain: str, rule: CompiledRule, leaves: list[Leaf]) -> list[str]:
+    problems: list[str] = []
+    named_ages = set()
+    for match in _AGE_RE.finditer(plain):
+        band = "60+" if match["older"] else f"{match['minimum']}-{match['maximum']}"
+        if band in _ENUM_VALUES:
+            named_ages.add(band)
+    age_values = {
+        value for leaf in leaves
+        if leaf.fact == "event.customer.age_band"
+        for value in _leaf_values(leaf) if isinstance(value, str)
+    }
+    for band in sorted(named_ages - age_values):
+        problems.append(f"the customer's age band must retain the enum value {band!r}")
+
+    # Age-band wording can look like a numeric bound, especially "aged 60 or more".
+    comparison_text = _AGE_RE.sub(lambda match: " " * len(match[0]), plain)
+    numeric_leaves = Counter(
+        (leaf.op, leaf.value) for leaf in leaves if type(leaf.value) is int
+    )
+    amount_leaves = {
+        (leaf.op, leaf.value) for leaf in leaves if leaf.fact == "event.amount" and type(leaf.value) is int
+    }
+    feature_filters = [
+        spec.filter for leaf in leaves
+        if (spec := FEATURES.get(leaf.fact)) is not None and spec.filter is not None
+    ]
+    for field, operator, value in feature_filters:
+        if type(value) is int:
+            bound = (Operator(operator), value)
+            numeric_leaves[bound] += 1
+            if field == "amount":
+                amount_leaves.add(bound)
+    text_bounds: Counter[tuple[Operator, int]] = Counter()
+    for match in _BOUND_RE.finditer(comparison_text):
+        phrase = (match["prefix"] or match["suffix"]).lower()
+        value = int(match["right"] or match["left"])
+        bound = (_BOUNDARIES[phrase], value)
+        text_bounds[bound] += 1
+        preceding = comparison_text[max(0, match.start() - 48):match.start()]
+        if _AMOUNT_PREFIX_RE.search(preceding) and bound not in amount_leaves:
+            problems.append(f"the amount comparison must use {bound[0].value} with {value}")
+    for (op, value), count in (text_bounds - numeric_leaves).items():
+        problems.append(f"the text requires {count} more {op.value} comparison(s) with {value}")
+
+    operators = Counter(leaf.op for leaf in leaves)
+    operators[Operator.IS_MISSING] += sum(operator == "is_missing" for _, operator, _ in feature_filters)
+    operators[Operator.EQ] += sum(operator in {"is_false", "is_true"} for _, operator, _ in feature_filters)
+    for op, pattern in _OPERATOR_PHRASES.items():
+        if len(pattern.findall(comparison_text)) > operators[op]:
+            problems.append(f"the text contains a {op.value} comparison missing from the rule")
+    groups = _groups(rule.when)
+    for group, pattern in _GROUP_PHRASES.items():
+        if len(pattern.findall(comparison_text)) > groups[group]:
+            problems.append(f"the text names a {group.__name__} group missing from the rule")
+    return problems
+
+
 def check_rule(text: str, rule: CompiledRule) -> list[str]:
     problems: list[str] = []
     leaves = list(iter_leaves(rule.when))
+    plain = strip_quoted(text)
+    quotes = quoted_strings(text)
+    typed_literal = re.search(r"\bthe (?:number|string|boolean)\b|\b(?:true|false|null)\b", plain, re.I)
 
     for leaf in leaves:
         if leaf.fact.startswith(UNDEFINED_PREFIX):
@@ -83,21 +200,16 @@ def check_rule(text: str, rule: CompiledRule) -> list[str]:
             )
             continue
         expected = keyword_type(leaf.fact)
-        if leaf.op in (Operator.GT, Operator.GTE, Operator.LT, Operator.LTE) and expected != "int":
-            problems.append(f"{leaf.fact} is {expected}; {leaf.op.value} needs an integer fact")
         if leaf.op in (Operator.EQ, Operator.NEQ, Operator.IN, Operator.NOT_IN):
             for value in _leaf_values(leaf):
                 kind = "bool" if isinstance(value, bool) else "int" if type(value) is int else "str" if isinstance(value, str) else "null"
-                if kind != expected and not re.search(r"\bthe (number|string)\b|\bnull\b", text, re.I):
+                if kind != expected and typed_literal is None:
                     problems.append(
                         f"{leaf.fact} holds {expected} but the value {json.dumps(value)} is {kind}, and the text "
                         "does not name a different type"
                     )
-        if leaf.op is Operator.CONTAINS_ANY and expected != "str":
-            problems.append(f"{leaf.fact} is {expected}; contains_any needs a string fact")
 
-    plain = strip_quoted(text)
-    text_numbers = Counter(numbers_in(plain))
+    text_numbers = set(numbers_in(plain))
     accounted: set[int] = set()
     rule_ints: set[int] = set()
     rule_strings: list[str] = []
@@ -111,23 +223,32 @@ def check_rule(text: str, rule: CompiledRule) -> list[str]:
                 rule_ints.add(value)
             elif isinstance(value, str):
                 rule_strings.append(value)
-                accounted.update(numbers_in(value))
+                if leaf.fact == "event.customer.age_band" and value in _ENUM_VALUES:
+                    accounted.update(int(number) for number in re.findall(r"\d+", value))
+                else:
+                    accounted.update(numbers_in(value))
     accounted |= rule_ints
 
     for number in rule_ints:
-        if number not in text_numbers and str(number) not in quoted_strings(text):
+        if number not in text_numbers and str(number) not in quotes:
             problems.append(f"the number {number} is in the rule but not in the text")
     for number in text_numbers:
         if number not in accounted:
             problems.append(f"the number {number} in the text is not used by any value or keyword window")
 
-    quotes = quoted_strings(text)
     for value in rule_strings:
         if value not in quotes and value not in _ENUM_VALUES:
             problems.append(f"the string {json.dumps(value)} is neither quoted in the text nor a published enum value")
-    for quote in quotes:
-        if quote not in rule_strings:
-            problems.append(f"the quoted text {json.dumps(quote)} must appear exactly as a string value")
+    for quote in Counter(quotes) - Counter(rule_strings):
+        problems.append(f"the quoted text {json.dumps(quote)} must appear exactly as a string value")
+    quoted_lists = [
+        [value for value in leaf.value if isinstance(value, str)]
+        for leaf in leaves if isinstance(leaf.value, list)
+    ]
+    if len(quoted_lists) == 1 and Counter(quoted_lists[0]) == Counter(quotes) and quoted_lists[0] != quotes:
+        problems.append("retain the order of the quoted list values")
+
+    problems.extend(_check_condition_words(plain, rule, leaves))
 
     outcome = detect_outcome(text)
     if outcome["decision"] is not None and outcome["decision"] != rule.then.decision:
@@ -140,18 +261,6 @@ def check_rule(text: str, rule: CompiledRule) -> list[str]:
         problems.append(f"stop must be {str(outcome['stop']).lower()} for this text")
 
     return problems
-
-
-def enforce_outcome(text: str, rule: CompiledRule) -> CompiledRule:
-    outcome = detect_outcome(text)
-    then = rule.then
-    decision = outcome["decision"] or then.decision
-    reason = outcome["reason"] or then.reason
-    freeze = outcome["freeze"] and decision is Decision.DECLINE
-    stop = rule.stop if outcome["stop"] is None else outcome["stop"]
-    if (decision, reason, freeze, stop) == (then.decision, then.reason, then.freeze, rule.stop):
-        return rule
-    return CompiledRule(id=rule.id, when=rule.when, then=type(then)(decision, reason, freeze), stop=stop)
 
 
 def canonical(condition: Condition) -> Any:
@@ -171,23 +280,3 @@ def rule_signature(rule: CompiledRule) -> str:
     return json.dumps(
         [canonical(rule.when), rule.then.decision.value, rule.then.reason.value, rule.then.freeze, rule.stop]
     )
-
-
-def _sanitize(condition: Condition) -> Condition:
-    match condition:
-        case Leaf(fact, op, value):
-            if fact in ALL_KEYWORDS or _UNDEFINED_RE.fullmatch(fact):
-                return condition
-            name = re.sub(r"[^a-z0-9_]+", "_", fact.lower()).strip("_")[:64] or "unknown"
-            return Leaf(f"{UNDEFINED_PREFIX}{name}", op, value)
-        case AllOf(children):
-            return AllOf(tuple(_sanitize(c) for c in children))
-        case AnyOf(children):
-            return AnyOf(tuple(_sanitize(c) for c in children))
-        case NotOf(child):
-            return NotOf(_sanitize(child))
-    raise TypeError(condition)
-
-
-def sanitize_facts(rule: CompiledRule) -> CompiledRule:
-    return CompiledRule(id=rule.id, when=_sanitize(rule.when), then=rule.then, stop=rule.stop)

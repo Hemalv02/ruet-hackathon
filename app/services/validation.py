@@ -11,6 +11,7 @@ from app.schemas.events import (
     EVENT_SPECS,
     Event,
     FieldSpec,
+    event_data,
     is_json_int,
     parse_date,
     parse_timestamp,
@@ -67,7 +68,7 @@ class EventValidator:
             type=event_type,
             ts=ts,
             received_at=received_at,
-            data=obj,
+            data=event_data(obj, event_type),
         )
 
     def check_fields(
