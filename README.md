@@ -130,12 +130,6 @@ docker compose cp api:/srv/data/exchanges.jsonl ./exchanges.jsonl
 
 The exchange log rotates and retains up to three backups by default. If you enable full body capture for debugging, handle the files as private data.
 
-## Submission
-
-- Submit the public HTTPS base URL, a public GitHub repository or one shared with the organizer, and the explanation video used to break ties.
-- Run `uv run --locked python -m tests.replay_http https://your-service.example` against the submitted base URL.
-- Submissions close at 10:00 PM on 10 December 2026, Bangladesh time (UTC+06:00). The service must stay available through 10:00 PM on 12 December. The problem statement freezes commits and redeploys when submissions close.
-
 ## AI tooling
 
 Codex and Claude Code were used during development. At runtime, Night Watch uses the OpenAI Responses API to translate English rules that need a model. Provider requests contain rule text and translation feedback. The service computes facts, evaluates compiled rules, and updates account state locally.
