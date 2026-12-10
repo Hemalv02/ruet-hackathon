@@ -77,7 +77,7 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 
 **What the PDFs say.** PS 6 puts `SESSION_START` at seq 1 and `SESSION_END` at the final seq. PS 7.4 identifies the source account as the customer's own and an INTERNAL destination as another account in the night.
 
-**What we do.** A start at another seq, duplicate account or customer entries in the opening config, incorrect ownership, and an INTERNAL self-transfer return `400 INVALID_FIELD`. A missing account returns `400 UNKNOWN_ACCOUNT`. After `SESSION_END`, a new higher seq returns `400 INVALID_FIELD`. Previously recorded responses remain replayable, and skipped lower sequences stay stale. None of these 400s consumes a sequence number.
+**What we do.** A start at another seq, duplicate account or customer entries in the opening config, incorrect ownership, and an INTERNAL self-transfer return `400 INVALID_FIELD`. A missing account returns `400 UNKNOWN_ACCOUNT`, checked before duplicate and stale-sequence checks like every other 400, including for a finished night reloaded for replay. After `SESSION_END`, a new higher seq returns `400 INVALID_FIELD`. Previously recorded responses remain replayable, and skipped lower sequences stay stale. None of these 400s consumes a sequence number.
 
 **Risk.** Low.
 
@@ -162,8 +162,8 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 **What the PDFs say.** PS 5.1 counts out-of-contract replies and timeouts as failures.
 
 **What we do.**
-- An ordinary event that reaches `RESPONSE_DEADLINE_SECONDS` (7.5 s) without a result gets `503 {"error":"TIMEOUT"}`. It is skipped for ledger and history updates and a duplicate replays the same response.
-- A processing or serialization failure can produce a replayable `500 {"error":"INTERNAL"}` in an initialized night. The journal records the reply without ledger or history effects.
+- An ordinary event that reaches `RESPONSE_DEADLINE_SECONDS` (7.5 s) without a result gets `503 {"error":"TIMEOUT"}`. It has no money, rule or verdict effect, but at its sequence turn it joins the history that later features read, also after a restart. A duplicate replays the same response.
+- A processing or serialization failure can produce a replayable `500 {"error":"INTERNAL"}` in an initialized night. The journal records the reply without money effects, and the event joins history at its turn.
 - A journal failure returns `503 {"error":"STORAGE_UNAVAILABLE"}` without applying the event. Controlled admission limits can also return errors before an event consumes its turn.
 
 The grader counts these responses as failures.

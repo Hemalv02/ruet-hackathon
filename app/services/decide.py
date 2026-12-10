@@ -108,6 +108,8 @@ class DecideService:
     def _admit(
         self, session: NightSession, event: Event, payload_key: str, arrived: float, received: float
     ) -> Reply | asyncio.Future[Reply]:
+        if problem := self.validator.account_error(event, session.accounts):
+            return problem.status, problem.body()
         stored = session.responses.get(event.seq)
         if stored is not None:
             if stored.payload_key != payload_key:
@@ -122,8 +124,6 @@ class DecideService:
             return _error(ErrorCode.INVALID_FIELD)
         if event.seq < session.next_seq:
             return _error(ErrorCode.STALE_SEQ)
-        if problem := self.validator.account_error(event, session.accounts):
-            return problem.status, problem.body()
         if (
             len(session.responses) + len(session.outstanding) >= self.max_events_per_session
             and event.type is not EventType.SESSION_END
@@ -202,7 +202,10 @@ class DecideService:
                     except Exception:
                         logger.exception("Event processing failed", extra={"fields": {"seq": item.event.seq}})
                         if self._can_process(session, item):
+                            item.failed = True
                             self._store_failure(session, item, (500, {"error": "INTERNAL"}), ordered=True)
+                if item.failed:
+                    self._record_failed(session, item)
                 if session.ready:
                     await asyncio.sleep(0)
         finally:
@@ -222,7 +225,24 @@ class DecideService:
                 "Event not answered in time",
                 extra={"fields": {"session_id": session.session_id, "seq": item.event.seq}},
             )
+            item.failed = True
             self._store_failure(session, item, TIMEOUT)
+
+    def _record_failed(self, session: NightSession, item: PendingEvent) -> None:
+        item.failed = False
+        event = item.event
+        if session.committed_seq == 0 or event.seq in session.processed or event.type in RULESET_TYPES:
+            return
+        if session.responses.get(event.seq) is None:
+            return
+        watermark = max(session.committed_seq, event.seq)
+        try:
+            self.repository.record_history(session, event, watermark)
+            session.committed_seq = watermark
+        except SessionPersistenceError:
+            logger.exception("Could not record a failed event in history", extra={"fields": {"seq": event.seq}})
+        session.history.append(event)
+        session.processed[event.seq] = event
 
     async def _process(self, session: NightSession, item: PendingEvent) -> None:
         event = item.event

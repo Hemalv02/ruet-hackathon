@@ -110,7 +110,7 @@ def test_multiple_gaps_expire_independently_of_the_worker() -> None:
     asyncio.run(run())
 
 
-def test_timed_out_delivery_has_no_history_or_money_effect_and_replays() -> None:
+def test_timed_out_delivery_joins_history_without_money_effect_and_replays() -> None:
     async def run() -> None:
         decide = service(deadline=0.05)
         assert (await decide.handle(start(gap_ms=125)))[0] == 200
@@ -122,7 +122,10 @@ def test_timed_out_delivery_has_no_history_or_money_effect_and_replays() -> None
         assert await decide.handle(transfer) == first
         next_reply = await decide.handle(event(4, "TRANSFER"))
         assert next_reply[1]["balance_after"] == 65000
-        assert 3 not in session_of(decide).processed
+        night = session_of(decide)
+        assert 3 in night.processed
+        assert [item.seq for item in night.history.for_key("account_id", "A-113")] == [3, 4]
+        assert 3 not in night.decisions
 
     asyncio.run(run())
 
@@ -250,7 +253,8 @@ def test_expired_rule_evaluation_cannot_commit_a_debit() -> None:
         assert reply == (503, {"error": "TIMEOUT"})
         assert await decide.handle(payment) == reply
         assert session_of(decide).accounts["A-113"].available == 80000
-        assert 2 not in session_of(decide).processed
+        assert 2 in session_of(decide).processed
+        assert 2 not in session_of(decide).decisions
 
     asyncio.run(run())
 
@@ -304,7 +308,7 @@ def test_late_provider_result_cannot_activate_a_failed_update() -> None:
     asyncio.run(run())
 
 
-def test_failed_response_serialization_changes_no_money_or_history() -> None:
+def test_failed_response_serialization_changes_no_money_but_joins_history() -> None:
     async def run() -> None:
         decide = service()
         assert await decide.handle(start()) == ACK
@@ -314,7 +318,7 @@ def test_failed_response_serialization_changes_no_money_or_history() -> None:
         assert await decide.handle(payload) == (500, {"error": "INTERNAL"})
         night = session_of(decide)
         assert night.accounts["A-113"].available == 80000
-        assert 2 not in night.processed
+        assert 2 in night.processed
         assert 2 not in night.decisions
         assert (await decide.handle(event(3, "TRANSFER")))[1]["balance_after"] == 65000
 
@@ -360,5 +364,80 @@ def test_session_boundaries_and_account_errors_are_non_consuming() -> None:
         assert await decide.handle(event(4, "TRANSFER")) == invalid
         assert await decide.handle(valid) == reply
         assert session_of(decide).accounts["A-113"].available == 65000
+
+    asyncio.run(run())
+
+
+def _failed_logins(decide: DecideService, seq: int) -> Any:
+    night = session_of(decide)
+    transfer = EventValidator().validate(
+        {**copy.deepcopy(VALID_OF_EACH_TYPE["TRANSFER"]), "seq": seq,
+         "ts": (datetime.fromisoformat(EVENTS[1]["ts"]) + timedelta(seconds=seq)).isoformat(),
+         "received_at": (datetime.fromisoformat(EVENTS[1]["ts"]) + timedelta(seconds=seq)).isoformat()}
+    )
+    return FactService().value("f.failed_logins_45m", transfer, night)
+
+
+def test_timed_out_login_still_counts_for_later_features() -> None:
+    async def run() -> None:
+        decide = service(deadline=0.05)
+        assert (await decide.handle(start(gap_ms=125)))[0] == 200
+        login = event(3, "LOGIN", success=False)
+        assert await decide.handle(login) == (503, {"error": "TIMEOUT"})
+        await asyncio.sleep(0.15)
+        assert (await decide.handle(event(4, "LOGIN", success=False)))[0] == 200
+        assert _failed_logins(decide, 5) == 2
+        assert await decide.handle(login) == (503, {"error": "TIMEOUT"})
+        assert await decide.handle(event(2, "LOGIN")) == (409, {"error": "STALE_SEQ"})
+
+    asyncio.run(run())
+
+
+def test_timed_out_event_survives_restart_without_money_effect(tmp_path: Any) -> None:
+    from app.repositories.sessions import SQLiteSessionRepository
+
+    async def run() -> None:
+        path = tmp_path / "nights.sqlite3"
+        decide = service(deadline=0.05, repo=SQLiteSessionRepository(path))
+        assert (await decide.handle(start(gap_ms=125)))[0] == 200
+        assert await decide.handle(event(3, "TRANSFER")) == (503, {"error": "TIMEOUT"})
+        await asyncio.sleep(0.15)
+        assert (await decide.handle(event(4, "LOGIN", success=False)))[0] == 200
+        decide.repository.close()
+
+        restored = service(deadline=0.05, repo=SQLiteSessionRepository(path))
+        night = session_of(restored)
+        assert set(night.processed) >= {1, 3, 4}
+        assert night.accounts["A-113"].available == 80000
+        assert [item.seq for item in night.history.for_key("account_id", "A-113")] == [3]
+        reply = await restored.handle(event(5, "TRANSFER"))
+        assert reply[1]["balance_after"] == 65000
+        assert await restored.handle(event(3, "TRANSFER")) == (503, {"error": "TIMEOUT"})
+
+    asyncio.run(run())
+
+
+def test_unknown_account_is_reported_before_sequence_conflicts(tmp_path: Any) -> None:
+    from app.repositories.sessions import SQLiteSessionRepository
+
+    unknown = (400, {"error": "UNKNOWN_ACCOUNT"})
+
+    async def run() -> None:
+        path = tmp_path / "nights.sqlite3"
+        decide = service(repo=SQLiteSessionRepository(path))
+        assert await decide.handle(start()) == ACK
+        answered = await decide.handle(event(2, "TRANSFER"))
+        assert answered[0] == 200
+        assert await decide.handle(event(2, "TRANSFER", account_id="A-999")) == unknown
+        internal = {**VALID_OF_EACH_TYPE["TRANSFER"]["counterparty"], "account_id": "A-999"}
+        assert await decide.handle(event(2, "TRANSFER", rail="INTERNAL", counterparty=internal)) == unknown
+        assert await decide.handle(event(2, "TRANSFER")) == answered
+        assert await decide.handle(event(3, "SESSION_END")) == ACK
+        decide.repository.close()
+
+        restored = service(repo=SQLiteSessionRepository(path))
+        assert await restored.handle(event(2, "TRANSFER")) == answered
+        assert await restored.handle(event(2, "TRANSFER", account_id="A-999")) == unknown
+        assert await restored.handle(event(2, "LOGIN", device_id="D-x")) == (409, {"error": "PAYLOAD_MISMATCH"})
 
     asyncio.run(run())

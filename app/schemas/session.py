@@ -75,6 +75,7 @@ class PendingEvent:
     received: float
     deadline: float
     deadline_timer: asyncio.TimerHandle | None = None
+    failed: bool = False
 
 
 @dataclass(slots=True)

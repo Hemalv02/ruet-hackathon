@@ -43,6 +43,8 @@ class SessionRepository(Protocol):
         committed_seq: int | None = None,
     ) -> None: ...
 
+    def record_history(self, session: NightSession, event: Event, committed_seq: int) -> None: ...
+
     def advance_watermark(self, session: NightSession, committed_seq: int) -> None: ...
 
     def discard(self, session: NightSession) -> None: ...
@@ -73,6 +75,9 @@ class InMemorySessionRepository:
         rules: LiveRules | None = None,
         committed_seq: int | None = None,
     ) -> None:
+        pass
+
+    def record_history(self, session: NightSession, event: Event, committed_seq: int) -> None:
         pass
 
     def advance_watermark(self, session: NightSession, committed_seq: int) -> None:
@@ -253,6 +258,17 @@ class SQLiteSessionRepository:
         if closing:
             self._active.pop(session.session_id, None)
 
+    def record_history(self, session: NightSession, event: Event, committed_seq: int) -> None:
+        try:
+            with self._connection:
+                self._connection.execute(
+                    "UPDATE session_events SET event = ? WHERE session_id = ? AND seq = ?",
+                    (_encode(event.data), session.session_id, event.seq),
+                )
+                self._update_watermark(session.session_id, committed_seq, time())
+        except (sqlite3.Error, OverflowError, ValueError) as error:
+            raise SessionPersistenceError("could not record event history") from error
+
     def advance_watermark(self, session: NightSession, committed_seq: int) -> None:
         try:
             with self._connection:
@@ -334,7 +350,7 @@ class SQLiteSessionRepository:
             config=SessionConfig.from_json(config),
             accounts={
                 account["account_id"]: AccountState(account["account_id"], account["customer_id"], account["balance"])
-                for account in (() if replay_only else config["accounts"])
+                for account in config["accounts"]
             },
             committed_seq=committed_seq,
             next_seq=committed_seq + 1,
@@ -358,7 +374,9 @@ class SQLiteSessionRepository:
             if event_json is None:
                 continue
             event = _decode_event(event_json)
-            if rules_json is not None:
+            if status in (500, 503):
+                pass
+            elif rules_json is not None:
                 session.rules = _decode_rules(event, rules_json)
             elif event.is_money:
                 BankService.apply_money_response(

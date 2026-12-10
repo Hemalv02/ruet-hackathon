@@ -182,7 +182,7 @@ def test_completed_replay_respects_retention_time_and_count(tmp_path: Path, monk
         assert restored.closed_seq == 2
         assert restored.responses == {2: last_reply}
         assert not restored.processed
-        assert not restored.accounts
+        assert set(restored.accounts) == {"A-113", "A-200"}
         assert repository.count() == 1
         clock[0] += 10
         assert repository.get(second.session_id) is None
