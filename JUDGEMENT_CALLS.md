@@ -6,9 +6,11 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 
 **What the PDFs say.** RL 1.2: a rule that matches with `stop: true` ends evaluation. PS 8.2: `reason_codes` come "from the matched rules … Order matters." PS 10.2 step 6: a freeze applies when "the final decision is DECLINE and any matched DECLINE rule has freeze". No section says how decisions combine when more than one rule matches.
 
+**Organizer clarification (10 Dec, 8:31 PM).** The engine chooses the strictest decision, DECLINE > HOLD > APPROVE. `reason_codes` contains reasons only from matched rules whose decision is the winning decision.
+
 **What we do.**
 - Decision: the most severe decision among the matched rules, DECLINE > HOLD > APPROVE.
-- `reason_codes`: the reasons of the matched rules, in evaluation order, without duplicates. `NONE` is dropped when any fraud family is present, and `["NONE"]` is used when nothing else remains.
+- `reason_codes`: the reasons of the matched rules whose decision equals the winning decision, in evaluation order, without duplicates. `NONE` is dropped when any fraud family is present, and `["NONE"]` is used when nothing else remains.
 - `matched_rules`: every matched rule id in evaluation order.
 - No rule matched: the ruleset `default` decision, with `reason_codes` set to `[default.reason]`.
 
@@ -22,9 +24,11 @@ The Problem Statement (PS) and Rule Language (RL) leave a few behaviours open. T
 
 **What the PDFs say.** PS 6: a duplicate is the same event delivered again "(same `seq`, same payload)". PS 8.4: `PAYLOAD_MISMATCH` is returned when "A `seq` you already have arrives with a different payload."
 
-**What we do.** We compare the canonical JSON of the declared request fields and the two optional inputs explicitly named in the feature table. Recursive normalization drops unrelated fields. The comparison includes `received_at` and distinguishes an absent optional memo from an explicit null.
+**Organizer clarification (10 Dec, 8:31 PM).** A duplicate has the same `session_id`, `seq` and payload, except that `received_at` may differ.
 
-**Why.** The request contract says to ignore undeclared fields. The feature table names `LOGIN.amount` and `MFS_CASHOUT.device_id` for specific history features. The service retains correctly typed values of those fields for history and treats them as missing for direct `event.*` comparisons on those event types.
+**What we do.** We compare the canonical JSON of the declared request fields. Recursive normalization drops unrelated fields, including fields the request schema does not list for that event type. The comparison excludes `received_at` and distinguishes an absent optional memo from an explicit null.
+
+**Why.** PS 7.2 says fields not listed in the request schema may appear and must be ignored. `LOGIN.amount` and `MFS_CASHOUT.device_id` are not listed, so `f.cust_amt_60m` effectively sums transfers and `f.dev_big_60m` effectively counts transfers, and direct `event.*` reads treat those fields as missing.
 
 **Risk.** Medium. If the grader resends a duplicate with a different `received_at`, we answer `409 PAYLOAD_MISMATCH` where it may expect a replay.
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 from pathlib import Path
@@ -10,6 +11,8 @@ from typing import Protocol
 from app.schemas.enums import Decision, EventType
 from app.schemas.events import Event, parse_timestamp
 from app.schemas.rules import CompiledRuleset, Ruleset, compiled_rule_to_json, parse_compiled_rule
+
+logger = logging.getLogger(__name__)
 from app.schemas.session import AccountState, LiveRules, NightSession, SessionConfig, StoredResponse
 from app.services.bank import BankService
 
@@ -137,7 +140,8 @@ class SQLiteSessionRepository:
             self._connection = sqlite3.connect(path, timeout=0.1)
             try:
                 self._connection.execute("PRAGMA journal_mode = WAL")
-                self._connection.execute("PRAGMA synchronous = FULL")
+                self._connection.execute("PRAGMA synchronous = NORMAL")
+                self._connection.execute("PRAGMA temp_store = MEMORY")
                 self._connection.execute("PRAGMA foreign_keys = ON")
                 page_size = self._connection.execute("PRAGMA page_size").fetchone()[0]
                 max_pages = max_database_bytes // page_size
@@ -279,6 +283,15 @@ class SQLiteSessionRepository:
     def _prune(self, now: float, *, force: bool = False) -> None:
         if not force and now < self._next_prune:
             return
+        try:
+            self._delete_expired(now)
+        except sqlite3.Error:
+            if force:
+                raise
+            logger.exception("Session cleanup failed")
+        self._next_prune = now + min(60, self.active_idle_ttl_seconds, self.completed_ttl_seconds)
+
+    def _delete_expired(self, now: float) -> None:
         with self._connection:
             self._connection.execute(
                 "DELETE FROM sessions WHERE completed_at <= ?", (now - self.completed_ttl_seconds,)
@@ -291,7 +304,6 @@ class SQLiteSessionRepository:
             self._connection.executemany("DELETE FROM sessions WHERE session_id = ?", expired)
         for (session_id,) in expired:
             self._active.pop(session_id, None)
-        self._next_prune = now + min(60, self.active_idle_ttl_seconds, self.completed_ttl_seconds)
 
     def _busy(self, session_id: str) -> bool:
         session = self._active.get(session_id)

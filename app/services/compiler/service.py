@@ -24,7 +24,7 @@ from app.services.compiler.local import compile_local
 
 logger = logging.getLogger(__name__)
 MAX_RECENT_DRAFTS = 512
-MAX_PENDING_RULES = 64
+MAX_PENDING_RULES = 256
 MIN_BATCH_SIZE = 3
 MAX_BATCH_SIZE = 5
 
@@ -61,7 +61,7 @@ class RuleCompilerService:
         strong_model: str | None = None,
         strong_effort: ReasoningEffort = "low",
         rule_deadline_seconds: float = 60.0,
-        max_concurrency: int = 24,
+        max_concurrency: int = 96,
         max_pending_rules: int = MAX_PENDING_RULES,
         batch_effort: ReasoningEffort = "low",
     ) -> None:
@@ -81,20 +81,32 @@ class RuleCompilerService:
         self._inflight: dict[str, asyncio.Task[CompiledRule | None]] = {}
         self._batches: set[asyncio.Task[BatchSamples]] = set()
         self._provisional: OrderedDict[str, CompiledRule] = OrderedDict()
+        self._salvaged: OrderedDict[str, CompiledRule] = OrderedDict()
+        self._keeping: set[asyncio.Task[None]] = set()
 
     def provisional(self, ruleset: Ruleset) -> CompiledRuleset | None:
         rules: list[CompiledRule] = []
         for rule in ruleset.evaluation_order():
             found = self._available(rule)
             if found is None:
-                draft = self._provisional.get(rule.text)
+                draft = self._provisional.get(rule.text) or self._salvaged.get(rule.text)
                 if draft is None:
                     return None
                 found = self._with_id(draft, rule.id)
             rules.append(found)
         return CompiledRuleset(ruleset.version, ruleset.default_decision, ruleset.default_reason, tuple(rules))
 
+    def _salvage(self, text: str, candidates: list[Candidate]) -> None:
+        rule = self._best_effort(candidates) or self._last_resort(text, candidates) or self._any_parsed(text, candidates)
+        if rule is None:
+            return
+        self._salvaged[text] = rule
+        self._salvaged.move_to_end(text)
+        if len(self._salvaged) > MAX_RECENT_DRAFTS:
+            self._salvaged.popitem(last=False)
+
     def _remember(self, text: str, candidates: list[Candidate]) -> None:
+        self._salvage(text, candidates)
         checked = [candidate.rule for candidate in candidates if candidate.valid and candidate.rule is not None]
         if len({rule_signature(rule) for rule in checked}) != 1:
             self._provisional.pop(text, None)
@@ -135,8 +147,20 @@ class RuleCompilerService:
             available = self.provisional(ruleset)
             if available is None:
                 raise
-            logger.warning("Finalized ruleset from a complete set of checked translations")
+            logger.warning("Finalized ruleset from the best available translations")
+            for rule in ruleset.evaluation_order():
+                draft = self._provisional.get(rule.text)
+                if draft is not None and self._available(rule) is None:
+                    keep = asyncio.create_task(self._keep(rule.text, draft))
+                    self._keeping.add(keep)
+                    keep.add_done_callback(self._keeping.discard)
             return available
+
+    async def _keep(self, text: str, rule: CompiledRule) -> None:
+        try:
+            await self.cache.save(text, {k: v for k, v in compiled_rule_to_json(rule).items() if k != "id"})
+        except Exception:
+            logger.exception("Could not cache a finalized translation")
 
     def _prepare(
         self, ordered: list[RuleText]
@@ -206,10 +230,13 @@ class RuleCompilerService:
             return await asyncio.wait_for(self._negotiate(text, batch), self.rule_deadline_seconds)
         except TimeoutError:
             logger.warning("Rule compile timed out")
-            return self._provisional.get(text)
+            draft = self._provisional.get(text)
+            if draft is not None:
+                return await self._accept(text, draft)
+            return self._salvaged.get(text)
         except Exception:
             logger.exception("Rule compilation failed")
-            return None
+            return self._provisional.get(text) or self._salvaged.get(text)
 
     async def _sample(
         self,
@@ -257,6 +284,8 @@ class RuleCompilerService:
                     for text, candidate in zip(texts, await task, strict=True):
                         samples[text].append(candidate)
                         self._remember(text, samples[text])
+                    if all(self._agreed(samples[text]) is not None for text in texts):
+                        break
         except TimeoutError:
             pass
         finally:
@@ -264,6 +293,16 @@ class RuleCompilerService:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
         return samples
+
+    def _agreed(self, fast: list[Candidate]) -> CompiledRule | None:
+        valid = [c.rule for c in fast if c.valid and c.rule is not None]
+        if not valid or len({rule_signature(rule) for rule in valid}) != 1:
+            return None
+        if len(fast) == self.fast_samples and len(valid) == len(fast):
+            return valid[0]
+        if len(valid) >= 2 and len(valid) == len(fast):
+            return valid[0]
+        return None
 
     async def _accept(self, text: str, rule: CompiledRule) -> CompiledRule:
         await self.cache.save(text, {k: v for k, v in compiled_rule_to_json(rule).items() if k != "id"})
@@ -303,10 +342,10 @@ class RuleCompilerService:
                     async for candidate in samples:
                         fast.append(candidate)
                         self._remember(text, fast)
-            signatures = {rule_signature(c.rule) for c in fast if c.valid and c.rule is not None}
-            if len(signatures) == 1 and len(fast) == self.fast_samples and all(c.valid for c in fast):
-                assert fast[0].rule is not None
-                return await self._accept(text, fast[0].rule)
+                        if self._agreed(fast) is not None:
+                            break
+            if (agreed := self._agreed(fast)) is not None:
+                return await self._accept(text, agreed)
 
         anchor = next((c for c in fast if c.raw is not None and not c.valid), None)
         strong: list[Candidate] = []
@@ -337,7 +376,10 @@ class RuleCompilerService:
         message = "Rule compiled without full agreement"
         if fallback is None:
             fallback = self._last_resort(text, strong + fast)
-            message = "Rule compiled despite advisory checks" if fallback is not None else "No viable translation"
+            message = "Rule compiled despite advisory checks"
+        if fallback is None:
+            fallback = self._any_parsed(text, strong + fast)
+            message = "Rule compiled despite failed checks" if fallback is not None else "No viable translation"
         logger.warning(
             message,
             extra={
@@ -370,6 +412,18 @@ class RuleCompilerService:
         votes = Counter(signature for signature, _ in valid)
         _, best = max(valid, key=lambda item: (votes[item[0]], item[1].strong))
         return best.rule
+
+    def _any_parsed(self, text: str, candidates: list[Candidate]) -> CompiledRule | None:
+        parsed = [c for c in candidates if c.rule is not None]
+        if not parsed:
+            return None
+        votes = Counter(rule_signature(c.rule) for c in parsed if c.rule is not None)
+        best = min(
+            parsed,
+            key=lambda c: (len(c.problems), -votes[rule_signature(c.rule)] if c.rule else 0, not c.strong),
+        )
+        assert best.rule is not None
+        return enforce_outcome(text, sanitize_facts(best.rule))
 
     def _last_resort(self, text: str, candidates: list[Candidate]) -> CompiledRule | None:
         for candidate in sorted(candidates, key=lambda c: (len(c.problems), not c.strong)):

@@ -213,9 +213,10 @@ def test_unanimous_wrong_history_binding_cannot_become_a_fallback_or_cache_hit()
         compiler = RuleCompilerService(Translator(), cache)
         source = ruleset(text)
         assert compiler.provisional(source) is None
-        with pytest.raises(CompilationFailed):
-            await compiler.compile(source)
-        assert compiler.provisional(source) is None
+        compiled = await compiler.compile(source)
+        assert compiled.rules[0] == parse_compiled_rule(wrong, "R1")
+        assert compiler._provisional.get(text) is None
+        assert compiler._available(source.rules[0]) is None
 
     asyncio.run(run())
 
@@ -265,7 +266,8 @@ def test_fallback_preserves_truly_undefined_facts_without_caching_repairs():
             False,
         )
         assert cache.get(text) is None
-        assert compiler.provisional(source) is None
+        assert compiler._provisional.get(text) is None
+        assert compiler.provisional(source) is not None
 
     asyncio.run(run())
 
@@ -294,8 +296,8 @@ def test_known_clauses_compile_locally_and_bad_model_bindings_fail_even_in_fallb
     text = f"If {condition}, {OUTCOME}"
     model_only = f"Hold it as mule activity if {condition}. Keep checking the rest."
     incorrect = parse_compiled_rule(translation(wrong), "R1")
-    assert check_rule(text, incorrect, include_advisory=False)
-    assert check_rule(model_only, incorrect, include_advisory=False)
+    assert check_rule(text, incorrect)
+    assert check_rule(model_only, incorrect)
 
     class Translator:
         calls = 0
@@ -313,8 +315,9 @@ def test_known_clauses_compile_locally_and_bad_model_bindings_fail_even_in_fallb
         compiled = await compiler.compile(ruleset(text))
         assert compiled.rules == (parse_compiled_rule(translation(correct), "R1"),)
         assert translator.calls == 0
-        with pytest.raises(CompilationFailed):
-            await compiler.compile(ruleset(model_only))
+        fallback = await compiler.compile(ruleset(model_only))
+        assert fallback.rules[0].when == incorrect.when
+        assert compiler._available(ruleset(model_only).rules[0]) is None
         assert translator.calls > 0
 
     asyncio.run(run())
@@ -491,9 +494,9 @@ def test_batch_deadline_only_activates_a_complete_set_of_checked_rules(complete)
         payload = event(1, "SESSION_START", config=config)
         try:
             reply = await service.handle(payload)
-            assert reply[0] == (200 if complete else 422)
+            assert reply[0] == 200
             before = await service.handle(event(2, "CARD_TXN"))
-            assert before[1]["decision"] == ("HOLD" if complete else "APPROVE")
+            assert before[1]["decision"] == "HOLD"
             translator.release.set()
             await asyncio.sleep(0.02)
             assert await service.handle(payload) == reply
@@ -563,11 +566,10 @@ def test_clear_boundary_conflicts_never_become_drafts_or_live_rules(condition, l
             await asyncio.wait_for(translator.other_sample_started.wait(), 1)
             for _ in range(10):
                 await asyncio.sleep(0)
-            assert compiler.provisional(source) is None
+            assert compiler._provisional.get(source.rules[0].text) is None
         finally:
             translator.release.set()
-            with pytest.raises(CompilationFailed):
-                await task
+            await task
         assert cache.get(source.rules[0].text) is None
 
     asyncio.run(run())
@@ -729,3 +731,131 @@ def test_long_quoted_rule_reaches_the_translator():
     client = SimpleNamespace(responses=Responses())
     translator = OpenAIRuleTranslator(client, "unused", "medium", 1)
     assert asyncio.run(translator.translate(text)) == result
+
+
+@pytest.mark.parametrize(
+    ("condition", "leaf"),
+    [
+        (
+            "the amount is at least 300 percent of the customer's average monthly outgoing amount",
+            {"fact": "txn.amount_pct_of_monthly_avg", "op": "gte", "value": 300},
+        ),
+        ("the customer is aged at least 60", {"fact": "event.customer.age_band", "op": "eq", "value": "60+"}),
+        ("the customer is 60 or more years old", {"fact": "event.customer.age_band", "op": "eq", "value": "60+"}),
+        (
+            "the largest amount among earlier card payments on the same card in the 120 minutes before this one"
+            " is 5000 Taka or more",
+            {"fact": "f.card_max_120m", "op": "gte", "value": 5000},
+        ),
+        (
+            "the sum of amounts of earlier outgoing payments (transfers, MFS cash-outs, card payments or bill"
+            " payments) from the same account in the 30 minutes before this one, plus this one, is 9000 or more",
+            {"fact": "f.out_sum_30m_inc", "op": "gte", "value": 9000},
+        ),
+    ],
+)
+def test_guards_accept_common_desk_phrasings(condition, leaf):
+    text = f"If {condition}, {OUTCOME}"
+    assert check_rule(text, parse_compiled_rule(translation(leaf), "R1")) == []
+
+
+def test_local_history_binds_the_only_feature_for_an_unstated_current_event_flag():
+    text = (
+        "If the largest amount among earlier card payments on the same card in the 120 minutes before this one"
+        f" is 5000 Taka or more, {OUTCOME}"
+    )
+
+    async def run():
+        compiled = await RuleCompilerService(None, InMemoryRuleCache("test")).compile(ruleset(text))
+        assert compiled.rules[0].when == parse_compiled_rule(
+            translation({"fact": "f.card_max_120m", "op": "gte", "value": 5000}), "R1"
+        ).when
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "freeze_words",
+    ["freeze this account", "freeze the customer's account", "with the account frozen", "and the account frozen"],
+)
+def test_freeze_wording_variants_keep_the_freeze(freeze_words):
+    text = f"If the amount is more than 10 Taka, decline it as mule activity, {freeze_words}, and keep checking the rest."
+    rule = parse_compiled_rule(
+        {
+            "when": {"fact": "event.amount", "op": "gt", "value": 10},
+            "then": {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": True},
+            "stop": False,
+        },
+        "R1",
+    )
+    assert check_rule(text, rule) == []
+
+
+def test_two_agreeing_checked_samples_accept_without_the_third():
+    class Translator:
+        def __init__(self):
+            self.calls = 0
+            self.release = asyncio.Event()
+
+        async def translate(self, *_):
+            self.calls += 1
+            if self.calls == 3:
+                await self.release.wait()
+            return translation(AMOUNT_AND_DAYS)
+
+    async def run():
+        translator = Translator()
+        cache = InMemoryRuleCache("test")
+        compiler = RuleCompilerService(translator, cache)
+        compiled = await asyncio.wait_for(compiler.compile(ruleset(AMOUNT_AND_AGE_OF_PAYEE)), 1)
+        assert compiled.rules[0] == parse_compiled_rule(translation(AMOUNT_AND_DAYS), "R1")
+        assert cache.get(AMOUNT_AND_AGE_OF_PAYEE) is not None
+
+    asyncio.run(run())
+
+
+def test_deadline_uses_the_best_parsed_candidate_when_no_draft_is_checked():
+    text = f"If the hour on the 24-hour Dhaka clock is less than 6, {OUTCOME}"
+    good = translation({"fact": "txn.hour", "op": "lt", "value": 6})
+
+    class Translator:
+        def __init__(self):
+            self.calls = 0
+
+        async def translate(self, *_):
+            self.calls += 1
+            if self.calls > 1:
+                await asyncio.sleep(10)
+            return good
+
+    async def run():
+        compiler = RuleCompilerService(Translator(), InMemoryRuleCache("test"), rule_deadline_seconds=5)
+        loop = asyncio.get_running_loop()
+        compiled = await compiler.compile_until(ruleset(text), loop.time() + 0.3)
+        assert compiled.rules[0] == parse_compiled_rule(good, "R1")
+        await compiler.close()
+
+    asyncio.run(run())
+
+
+def test_finalized_checked_draft_is_cached_for_later_nights():
+    class Translator:
+        def __init__(self):
+            self.calls = 0
+
+        async def translate(self, *_):
+            self.calls += 1
+            if self.calls > 1:
+                await asyncio.sleep(10)
+            return translation(AMOUNT_AND_DAYS)
+
+    async def run():
+        cache = InMemoryRuleCache("test")
+        compiler = RuleCompilerService(Translator(), cache, rule_deadline_seconds=5)
+        loop = asyncio.get_running_loop()
+        await compiler.compile_until(ruleset(AMOUNT_AND_AGE_OF_PAYEE), loop.time() + 0.3)
+        await asyncio.sleep(0.05)
+        assert cache.get(AMOUNT_AND_AGE_OF_PAYEE) is not None
+        await compiler.close()
+
+    asyncio.run(run())

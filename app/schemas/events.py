@@ -404,11 +404,6 @@ def _declared_value(value: Any, spec: FieldSpec) -> Any:
 def event_data(obj: Mapping[str, Any], event_type: EventType) -> dict[str, Any]:
     data = _declared_fields(obj, ENVELOPE | EVENT_SPECS[event_type])
     data["type"] = obj["type"]
-
-    if event_type is EventType.LOGIN and is_json_int(amount := obj.get("amount")):
-        data["amount"] = amount
-    if event_type is EventType.MFS_CASHOUT and isinstance(device_id := obj.get("device_id"), str):
-        data["device_id"] = device_id
     return data
 
 
@@ -463,4 +458,5 @@ class Event:
         return MISSING
 
     def payload_key(self) -> str:
-        return hashlib.sha256(canonical_payload(self.data).encode("utf-8")).hexdigest()
+        compared = {key: value for key, value in self.data.items() if key != "received_at"}
+        return hashlib.sha256(canonical_payload(compared).encode("utf-8")).hexdigest()

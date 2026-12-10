@@ -109,9 +109,11 @@ class RuleEngine:
         if not matched:
             return EngineResult(ruleset.default_decision, [ruleset.default_reason])
 
-        winning_rule = max(matched, key=lambda rule: _SEVERITY[rule.then.decision])
+        decision = max(matched, key=lambda rule: _SEVERITY[rule.then.decision]).then.decision
         reasons: list[ReasonCode] = []
         for rule in matched:
+            if rule.then.decision is not decision:
+                continue
             if rule.then.reason is not ReasonCode.NONE and rule.then.reason not in reasons:
                 reasons.append(rule.then.reason)
-        return EngineResult(winning_rule.then.decision, reasons or [ReasonCode.NONE], matched)
+        return EngineResult(decision, reasons or [ReasonCode.NONE], matched)

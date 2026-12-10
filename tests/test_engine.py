@@ -105,7 +105,7 @@ def test_night0_full_replay_matches_expected() -> None:
 @pytest.mark.parametrize(
     ("hold_stops", "expected_decision", "expected_rules", "expected_reasons", "expected_freeze"),
     [
-        (False, "DECLINE", ["A", "H", "D"], ["SOCIAL_ENGINEERING_SCAM", "ACCOUNT_TAKEOVER"], True),
+        (False, "DECLINE", ["A", "H", "D"], ["ACCOUNT_TAKEOVER"], True),
         (True, "HOLD", ["A", "H"], ["SOCIAL_ENGINEERING_SCAM"], False),
     ],
 )

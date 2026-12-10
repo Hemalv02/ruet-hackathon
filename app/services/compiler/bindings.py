@@ -88,8 +88,9 @@ _EVENT_NAME = (
 _CURRENT_EVENT = r"(?:this (?:one|event|payment|transaction)|the current (?:event|payment|transaction))\b"
 _WINDOW = rf"\s+in (?:the )?(?P<window>[0-9]+) minutes? before {_CURRENT_EVENT}"
 _INCLUDING_CURRENT = (
-    rf"(?:\s*,?\s*(?:and\s+)?(?P<includes>(?:counting|including) {_CURRENT_EVENT}|"
-    rf"{_CURRENT_EVENT} (?:also counts|is (?:also )?(?:included|counted))\b))?"
+    rf"(?:\s*,?\s*(?:and\s+)?(?P<includes>(?:(?:also\s+)?counting|including|plus|together with|along with) "
+    rf"{_CURRENT_EVENT}(?:\s+(?:too|as well))?|"
+    rf"{_CURRENT_EVENT} (?:also counts|counts too|is (?:also )?(?:included|counted)|included|too|as well)\b))?"
 )
 _FEATURE_END = (
     rf"(?!\s*,?\s*(?:whose|that|with|where|excluding|except|counting|including|{_CURRENT_EVENT})\b)"
@@ -114,6 +115,22 @@ _FEATURE_BY_DESCRIPTION: Final = {
     for spec in FEATURES.values()
     if spec.filter is None and spec.kind in _FEATURE_MEASURES.values()
 }
+_FEATURE_BY_WINDOW: Final[dict[tuple[object, ...], tuple[str, ...]]] = {}
+for _spec in FEATURES.values():
+    if _spec.filter is None and _spec.kind in _FEATURE_MEASURES.values():
+        _window_key = (_spec.kind, _spec.types, _spec.key, _spec.window_min)
+        _FEATURE_BY_WINDOW[_window_key] = (*_FEATURE_BY_WINDOW.get(_window_key, ()), _spec.name)
+
+
+def _feature_for(key: tuple[object, ...], stated: bool) -> str | None:
+    if (exact := _FEATURE_BY_DESCRIPTION.get(key)) is not None:
+        return exact
+    if stated:
+        return None
+    candidates = _FEATURE_BY_WINDOW.get(key[:4], ())
+    return candidates[0] if len(candidates) == 1 else None
+
+
 _FIRST_PAID = re.compile(r"\b(?:the payee was first paid|the customer first paid (?:this|the) payee)\s+", re.I)
 _AMOUNT = re.compile(
     r"\b(?:the (?:(?:current|requested|transaction|payment) )?amount|"
@@ -211,7 +228,7 @@ def _history_binding(text: str, match: re.Match[str]) -> tuple[HistoryBinding, i
             end = bound.end()
     operator = BOUNDARIES[bound["prefix"] or bound["suffix"]] if bound else None
     value = int(bound["right"] or bound["left"]) if bound else None
-    return HistoryBinding(_FEATURE_BY_DESCRIPTION.get(key), minutes, operator, value), end
+    return HistoryBinding(_feature_for(key, groups["includes"] is not None), minutes, operator, value), end
 
 
 def history_bindings(text: str) -> Iterator[HistoryBinding]:

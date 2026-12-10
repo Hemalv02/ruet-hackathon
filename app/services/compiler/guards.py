@@ -27,10 +27,16 @@ _AMOUNT_PREFIX_RE: Final = re.compile(
     re.I,
 )
 _AGE_RE: Final = re.compile(
-    r"\b(?:aged|age band(?: is)?)\s+(?:from\s+)?(?:(?P<older>60\s*(?:\+|or more\b|or older\b))"
-    r"|(?P<minimum>18|26|36|46)\s*(?:[-–—]|to\s+|through\s+)(?P<maximum>25|35|45|59)\b)",
+    r"\b(?:aged|age band(?: is)?|(?:is|are|of|at|with an?)\s+age(?: band)?(?: of)?|age(?: band)? of)\s+"
+    r"(?:from\s+)?(?:(?P<older>(?:at least\s+60\b|60\s*(?:\+|or more\b|or older\b))"
+    r"(?:\s+years?(?:\s+old)?\b)?)"
+    r"|(?P<minimum>18|26|36|46)\s*(?:[-–—]|to\s+|through\s+)(?P<maximum>25|35|45|59)\b)"
+    r"|\b(?P<years>60\s+(?:or more|or older)\s+years?(?:\s+old)?\b|60\s+years?(?:\s+old)?\s+or\s+(?:more|older)\b)",
     re.I,
 )
+_HISTORIC_RE: Final = re.compile(r"\b(?:latest|last|previous|prior|most recent|earlier)\b", re.I)
+_HISTORIC_FIELDS: Final = frozenset({"event.memo", "event.method"})
+_RELATIVE_RE: Final = re.compile(r"\s*(?:%|per\s*cent|percent|times)\b|.*(?:%|per\s*cent|percent)", re.I)
 _OPERATOR_PHRASES: Final = {
     Operator.EQ: re.compile(r"\b(?:is equal to|equals)\b", re.I),
     Operator.NEQ: re.compile(r"\b(?:is not equal to|is something other than)\b", re.I),
@@ -70,7 +76,13 @@ _REASON_PATTERNS: Final = {
     ReasonCode.DORMANT_REACTIVATION: re.compile(r"\bdormant[\s-]+reactivation\b", re.I),
     ReasonCode.NONE: re.compile(r"\bno[\s-]+fraud[\s-]+reason\b", re.I),
 }
-_FREEZE_RE: Final = re.compile(r"\bfreez(?:e|es|ing)\s+the\s+account\b|\bfroze(?:n)?\s+the\s+account\b", re.I)
+_FREEZE_RE: Final = re.compile(
+    r"\bfreez(?:e|es|ing)\s+(?:the\s+|this\s+|that\s+|their\s+|its\s+|his\s+|her\s+)?"
+    r"(?:(?:customer|sender|payer|source)['’]s\s+|sending\s+|source\s+|customer\s+)?account\b"
+    r"|\bfroze(?:n)?\s+the\s+account\b"
+    r"|\baccount\s+(?:(?:is|gets|get|be|being|should\s+be|will\s+be|must\s+be)\s+)?frozen\b",
+    re.I,
+)
 _STOP_RE: Final = re.compile(r"\bany\s+further\s+rules?\b|\bno\s+further\s+rules?\b", re.I)
 _CONTINUE_RE: Final = re.compile(r"\bcheck(?:ing)?\s+the\s+rest\b", re.I)
 
@@ -126,9 +138,18 @@ def _typed_value(value: Any) -> Any:
     return type(value), value
 
 
-def _check_fact_bindings(text: str, plain: str, leaves: list[Leaf]) -> list[str]:
+def _check_fact_bindings(text: str, plain: str, leaves: list[Leaf], *, include_advisory: bool = True) -> list[str]:
     problems: list[str] = []
-    for expected in (*text_bindings(text), *balance_bindings(plain), *first_paid_bindings(plain)):
+    historic = _HISTORIC_RE.search(plain) is not None
+    expectations = (
+        *(
+            leaf for leaf in text_bindings(text)
+            if include_advisory or not (historic and leaf.fact in _HISTORIC_FIELDS)
+        ),
+        *balance_bindings(plain),
+        *first_paid_bindings(plain),
+    )
+    for expected in expectations:
         if not any(
             leaf.fact == expected.fact
             and leaf.op is expected.op
@@ -137,6 +158,9 @@ def _check_fact_bindings(text: str, plain: str, leaves: list[Leaf]) -> list[str]
         ):
             problems.append(f"the stated comparison must use {expected.fact} {expected.op.value}")
     for binding in history_bindings(plain):
+        if binding.operator is None and not include_advisory:
+            continue
+
         def matches(leaf: Leaf) -> bool:
             right_fact = (
                 leaf.fact == binding.fact if binding.fact is not None else bool(_UNDEFINED_RE.fullmatch(leaf.fact))
@@ -158,7 +182,7 @@ def _check_condition_words(
     problems: list[str] = []
     named_ages = set()
     for match in _AGE_RE.finditer(plain):
-        band = "60+" if match["older"] else f"{match['minimum']}-{match['maximum']}"
+        band = "60+" if match["older"] or match["years"] else f"{match['minimum']}-{match['maximum']}"
         if band in _ENUM_VALUES:
             named_ages.add(band)
     age_values = {
@@ -194,7 +218,8 @@ def _check_condition_words(
         bound = (BOUNDARIES[phrase], value)
         text_bounds[bound] += 1
         preceding = comparison_text[max(0, match.start() - 48):match.start()]
-        if _AMOUNT_PREFIX_RE.search(preceding) and bound not in amount_leaves:
+        relative = _RELATIVE_RE.match(comparison_text, match.end()) or _RELATIVE_RE.search(match[0])
+        if _AMOUNT_PREFIX_RE.search(preceding) and not relative and bound not in amount_leaves:
             problems.append(f"the amount comparison must use {bound[0].value} with {value}")
 
     for (op, value), count in (text_bounds - numeric_leaves).items():
@@ -275,7 +300,7 @@ def check_rule(text: str, rule: CompiledRule, *, include_advisory: bool = True) 
     for quote in missing_quotes:
         problems.append(f"the quoted text {json.dumps(quote)} must appear exactly as a string value")
 
-    problems.extend(_check_fact_bindings(text, plain, leaves))
+    problems.extend(_check_fact_bindings(text, plain, leaves, include_advisory=include_advisory))
     problems.extend(_check_condition_words(plain, rule, leaves, include_advisory=include_advisory))
 
     outcome = detect_outcome(text)

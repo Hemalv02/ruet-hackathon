@@ -7,7 +7,7 @@ from tests.test_contract import EVENTS, VALID_OF_EACH_TYPE, encode
 from tests.test_engine import TableCompiler, make_service
 
 
-def test_duplicate_ignores_extra_fields_but_compares_received_at() -> None:
+def test_duplicate_ignores_extra_fields_and_received_at() -> None:
     async def run() -> None:
         service = make_service()
         start = EVENTS[1]
@@ -21,6 +21,9 @@ def test_duplicate_ignores_extra_fields_but_compares_received_at() -> None:
         assert await service.handle(encode(replay)) == reply
 
         replay["received_at"] = "2026-12-10T22:30:01+06:00"
+        assert await service.handle(encode(replay)) == reply
+
+        replay["config"]["hold_capacity_per_hour"] += 1
         assert await service.handle(encode(replay)) == (409, {"error": "PAYLOAD_MISMATCH"})
 
     asyncio.run(run())
@@ -62,19 +65,18 @@ def test_money_out_ignores_keyword_from_another_event_type() -> None:
     asyncio.run(run())
 
 
-def test_fields_named_by_history_features_do_not_become_direct_facts() -> None:
+def test_unlisted_fields_are_ignored_everywhere() -> None:
     validator = EventValidator()
     login = validator.validate(EVENTS[2] | {"amount": 7000})
     cashout = validator.validate(VALID_OF_EACH_TYPE["MFS_CASHOUT"] | {"device_id": "D-ff02"})
 
-    assert login.get("amount") == 7000
+    assert login.get("amount") is MISSING
     assert login.direct_value("amount") is MISSING
-    assert cashout.get("device_id") == "D-ff02"
+    assert cashout.get("device_id") is MISSING
     assert cashout.direct_value("device_id") is MISSING
-    assert validator.validate(EVENTS[2] | {"amount": True}).get("amount") is MISSING
 
 
-def test_history_features_use_their_optional_inputs() -> None:
+def test_history_features_ignore_unlisted_inputs() -> None:
     text = (
         "If the number of earlier transfers or MFS cash-outs of at least 10000 Taka from the same device "
         "in the 60 minutes before this one is 1, and the total amount from earlier transfers or logins of "
@@ -111,7 +113,7 @@ def test_history_features_use_their_optional_inputs() -> None:
 
         status, body = await service.handle(encode(EVENTS[6] | {"seq": 4}))
         assert status == 200
-        assert body["decision"] == "HOLD"
-        assert body["facts"] == {"f.dev_big_60m": 1, "f.cust_amt_60m": 7000}
+        assert body["decision"] == "APPROVE"
+        assert body["facts"] == {"f.dev_big_60m": 0, "f.cust_amt_60m": 0}
 
     asyncio.run(run())

@@ -78,10 +78,10 @@ SQLite restores committed balances, holds, freezes, rules, history, and replies 
 
 | Topic | Implementation choice |
 | --- | --- |
-| Several rules match | Use the strongest decision in the order `DECLINE` > `HOLD` > `APPROVE`. Keep matched IDs in evaluation order, deduplicate reasons in that order, and include `NONE` only when there are no fraud reasons. |
-| What counts as the same payload | Compare normalized request fields, including `received_at`. Ignore unrelated fields and preserve the difference between an omitted memo and an explicit `null`. |
+| Several rules match | Use the strongest decision in the order `DECLINE` > `HOLD` > `APPROVE` (organizer clarification). Keep matched IDs in evaluation order. Take reasons only from matched rules whose decision equals the winning decision (organizer clarification), deduplicated in evaluation order, with `NONE` only when there are no fraud reasons. |
+| What counts as the same payload | Compare normalized request fields except `received_at`, which may differ between duplicates (organizer clarification). Ignore unrelated fields and preserve the difference between an omitted memo and an explicit `null`. |
 | Overlapping sequence gaps | Start waiting when the first valid event beyond a hole is admitted. Buffered events keep their original arrival times when they expose later holes. |
-| Fields shared across the two PDFs | Restrict direct rule facts to applicable keywords. Retain well-typed `LOGIN.amount` and `MFS_CASHOUT.device_id` for the specific history features that reference them. |
+| Fields shared across the two PDFs | Restrict direct rule facts to applicable keywords. Ignore unlisted fields such as `LOGIN.amount` and `MFS_CASHOUT.device_id` everywhere, including history features (PS 7.2). |
 
 See [Judgement Calls](JUDGEMENT_CALLS.md) for the rationale and the remaining grader-dependent assumptions.
 
